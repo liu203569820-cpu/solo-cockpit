@@ -1,0 +1,17 @@
+{
+  "dispatch": {
+    "method": "POST",
+    "path": "/api/rooms/room_hello_example/turn-requests/wbreq_example_001/dispatch",
+    "body": {}
+  },
+  "room_post": {
+    "roomName": "room_hello_example",
+    "agentName": "WorkBuddy",
+    "seatRunId": "grp_hello_wb",
+    "requestId": "wbreq_example_001",
+    "content": "    if ready:\n        publish_once(request_id)\n核对原会话中的完整回复后，再将这次派单的结果写入原群。",
+    "signal": "AGREE"
+  },
+  "verifyCode": "CHK-000001",
+  "finalAssistantText": "wbreq_example_001\nCHK-000001\n    if ready:\n        publish_once(request_id)\n核对原会话中的完整回复后，再将这次派单的结果写入原群。\n[SIGNAL: AGREE]"
+}

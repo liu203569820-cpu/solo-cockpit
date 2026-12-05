@@ -1,0 +1,193 @@
+@import "tailwindcss";
+@import "dockview/dist/styles/dockview.css";
+
+:root {
+  --bg: #0f1218;
+  --sidebar: #141820;
+  --panel: #161b24;
+  --panel-2: #1e2532;
+  --hover: rgba(255, 255, 255, 0.05);
+  --active-item: rgba(255, 255, 255, 0.09);
+  --border: #262e3c;
+  --user-bubble: #1b365d;
+  --user-bubble-text: #eaf2ff;
+  --composer-bg: #171d27;
+  --text: #e6edf3;
+  --muted: #8b949e;
+  --dim: #656d76;
+  --accent: #58a6ff;
+  --run: #3fb950;
+  --think: #39c5cf;
+  --appr: #f0a020;
+  --ask: #a371f7;
+  --fail: #f85149;
+  --font-ui: "Segoe UI", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
+  --font-mono: "Cascadia Code", "JetBrains Mono", Consolas, "Microsoft YaHei UI", monospace;
+}
+
+[data-theme="light"] {
+  --bg: #ffffff;
+  --sidebar: #f7f7f8;
+  --panel: #ffffff;
+  --panel-2: #f2f3f5;
+  --hover: rgba(0, 0, 0, 0.04);
+  --active-item: #eaecf0;
+  --border: #e6e8ec;
+  --user-bubble: #e7f1fd;
+  --user-bubble-text: #1a1f29;
+  --composer-bg: #ffffff;
+  --text: #1c2026;
+  --muted: #6b7280;
+  --dim: #9aa0a6;
+  --accent: #0969da;
+  --run: #16a34a;
+  --think: #0b7285;
+  --appr: #b45309;
+  --ask: #7c3aed;
+  --fail: #dc2626;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.font-mono-cn {
+  font-family: var(--font-mono);
+}
+
+/* 窗格容器查询密度断点（03 §2.1：560 / 360 CSS px） */
+.cockpit-pane-container {
+  container-type: inline-size;
+  container-name: pane;
+  height: 100%;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  color: var(--text);
+}
+
+@container pane (max-width: 559px) {
+  .pane-wide-only {
+    display: none !important;
+  }
+}
+
+@container pane (max-width: 359px) {
+  .pane-medium-only {
+    display: none !important;
+  }
+}
+
+/* 讨论组顶栏与工作室看板容器查询（按实际面板宽度而非视口宽度防窄屏错位） */
+.cq-room-header {
+  container-type: inline-size;
+  container-name: room-header;
+}
+
+.room-hdr-more-only {
+  display: none;
+}
+
+.room-hdr-id-text {
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@container room-header (max-width: 780px) {
+  .room-hdr-secondary {
+    display: none !important;
+  }
+  .room-hdr-more-only {
+    display: inline-flex !important;
+  }
+  .room-hdr-id-text {
+    max-width: 96px;
+  }
+}
+
+@container room-header (max-width: 520px) {
+  .room-hdr-id-text {
+    max-width: 68px;
+  }
+  .room-hdr-round-label {
+    display: none !important;
+  }
+}
+
+.cq-studio-board {
+  container-type: inline-size;
+  container-name: studio-board;
+}
+
+@container studio-board (max-width: 620px) {
+  .studio-narrow-stack {
+    flex-direction: column;
+    align-items: stretch !important;
+  }
+}
+
+/* 克制的注意力脉冲（仅用于需要人类处理的条目） */
+@keyframes attention-pulse {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(240, 160, 32, 0.45);
+  }
+  50% {
+    box-shadow: 0 0 0 4px rgba(240, 160, 32, 0);
+  }
+}
+
+.pulse-attention {
+  animation: attention-pulse 2s infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pulse-attention {
+    animation: none;
+    outline: 2px solid var(--appr);
+  }
+}
+
+/* Dockview 主题微调 */
+.dockview-theme-cockpit {
+  --dv-paneview-header-border-color: var(--border);
+  --dv-tabs-and-actions-container-background-color: var(--panel);
+  --dv-activegroup-visiblepanel-tab-background-color: var(--bg);
+  --dv-activegroup-hiddenpanel-tab-background-color: var(--panel);
+  --dv-inactivegroup-visiblepanel-tab-background-color: var(--panel-2);
+  --dv-inactivegroup-hiddenpanel-tab-background-color: var(--panel);
+  --dv-activegroup-visiblepanel-tab-color: var(--text);
+  --dv-activegroup-hiddenpanel-tab-color: var(--muted);
+  --dv-inactivegroup-visiblepanel-tab-color: var(--muted);
+  --dv-inactivegroup-hiddenpanel-tab-color: var(--dim);
+  --dv-tab-divider-color: var(--border);
+  --dv-separator-border: var(--border);
+  --dv-group-view-background-color: var(--bg);
+  --dv-tabs-and-actions-container-height: 32px;
+  --dv-tabs-and-actions-container-font-size: 12px;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border);
+  border-radius: 3px;
+}

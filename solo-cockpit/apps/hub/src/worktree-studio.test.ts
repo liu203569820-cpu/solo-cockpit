@@ -1,0 +1,831 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { HubServer } from './server.js';
+import { buildRoomBrainPrompt, evaluateRoomStallWatchdog } from './room-brain.js';
+
+interface NodeRunnerInstance {
+  start(): void;
+  stop(): Promise<void>;
+}
+
+async function loadNodeRunnerHelpers(): Promise<{
+  NodeRunner: new (opts: Record<string, unknown>) => NodeRunnerInstance;
+  runGit: (cwd: string, args: string[], extraEnv?: Record<string, string>) => Promise<{ stdout: string; stderr: string }>;
+}> {
+  const runnerMod = (await import(
+    pathToFileURL(resolve(import.meta.dirname, '../../node-runner/dist/runner.js')).href
+  )) as { NodeRunner: new (opts: Record<string, unknown>) => NodeRunnerInstance };
+  const gitOpsMod = (await import(
+    pathToFileURL(resolve(import.meta.dirname, '../../node-runner/dist/git-ops.js')).href
+  )) as {
+    runGit: (cwd: string, args: string[], extraEnv?: Record<string, string>) => Promise<{ stdout: string; stderr: string }>;
+  };
+  return { NodeRunner: runnerMod.NodeRunner, runGit: gitOpsMod.runGit };
+}
+
+async function initTempGitRepo(
+  runGit: (cwd: string, args: string[], extraEnv?: Record<string, string>) => Promise<{ stdout: string; stderr: string }>,
+  prefix: string
+): Promise<string> {
+  const repo = mkdtempSync(join(tmpdir(), prefix));
+  await runGit(repo, ['init', '-b', 'main']);
+  await runGit(repo, ['config', 'user.name', 'cockpit-test']);
+  await runGit(repo, ['config', 'user.email', 'test@local']);
+  writeFileSync(join(repo, 'app.ts'), 'export const appVersion = 1;\n', 'utf8');
+  writeFileSync(join(repo, 'shared.ts'), 'export const sharedFlag = "init";\n', 'utf8');
+  writeFileSync(join(repo, 'primary-dirty.ts'), 'export const baseline = "clean";\n', 'utf8');
+  await runGit(repo, ['add', '.']);
+  await runGit(repo, ['commit', '-m', 'init']);
+  return repo;
+}
+
+async function setupHubWithRunner() {
+  const { NodeRunner, runGit } = await loadNodeRunnerHelpers();
+  const dir = mkdtempSync(join(tmpdir(), 'cockpit-wt-e2e-'));
+  const hubDir = join(dir, 'hub');
+  const runnerDir = join(dir, 'runner');
+  const hub = new HubServer({ host: '127.0.0.1', port: 0, dataDir: hubDir });
+  const info = await hub.start();
+
+  const pairingCode = hub.auth.issuePairingCode('human');
+  const pairRes = await fetch(`${info.url}/api/auth/pair`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: info.url },
+    body: JSON.stringify({ pairingCode }),
+  });
+  assert.equal(pairRes.status, 200);
+  const cookie = pairRes.headers.get('set-cookie')?.split(';')[0] ?? '';
+  const { csrfToken } = (await pairRes.json()) as { csrfToken: string };
+  const humanHdrs = {
+    'Content-Type': 'application/json',
+    Origin: info.url,
+    Cookie: cookie,
+    'X-Cockpit-Csrf': csrfToken,
+  };
+  const mcpToken = hub.auth.issueMcpToken('mcp:tester', ['read', 'propose']);
+  const mcpHdrs = {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${mcpToken}`,
+  };
+
+  // 注册并连接真实 NodeRunner
+  const nodeId = 'node-wt-test';
+  const nodeToken = hub.auth.issueNodeToken(nodeId, '测试节点');
+  const wsUrl = info.url.replace(/^http/, 'ws') + '/node-ws';
+  const runner = new NodeRunner({
+    nodeId,
+    label: '测试节点',
+    hubWsUrl: wsUrl,
+    hubHttpUrl: info.url,
+    nodeToken,
+    dataDir: runnerDir,
+  });
+  runner.start();
+
+  // 等待 NodeRunner 完成 node.hello 注册上线（NodeRecord 使用 status === 'online'）
+  try {
+    const deadline = Date.now() + 8_000;
+    let online = false;
+    while (Date.now() < deadline) {
+      const snap = await fetch(`${info.url}/api/snapshot`, { headers: { Cookie: cookie } });
+      const state = (await snap.json()) as { nodes?: Array<{ nodeId: string; status?: string; online?: boolean }> };
+      if (state.nodes?.some((n) => n.nodeId === nodeId && (n.status === 'online' || n.online === true))) {
+        online = true;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 60));
+    }
+    assert.equal(online, true, 'NodeRunner 必须通过 /node-ws 成功上线');
+  } catch (err) {
+    await runner.stop();
+    await hub.stop();
+    rmSync(dir, { recursive: true, force: true });
+    throw err;
+  }
+
+  return { dir, hub, runner, runGit, url: info.url, nodeId, humanHdrs, mcpHdrs };
+}
+
+test('E2E-1: 真实 Git Worktree 准备、Conflict Guard 同文件冲突预警、敏感文件拦截、返工复用与可信串行试合并', async () => {
+  const { dir, hub, runner, runGit, url, nodeId, humanHdrs } = await setupHubWithRunner();
+  const repo = await initTempGitRepo(runGit, 'cockpit-wt-repo1-');
+
+  try {
+    const { room } = hub.db.transaction(() =>
+      hub.rooms.openRoomInTx({
+        topic: 'Worktree 联调闭环验收',
+        question: '验证 Worktree 准备、Conflict Guard、返工复用与安全合并',
+        playbook: 'roundtable',
+        unsealed: true,
+        maxRounds: 4,
+        participants: [
+          {
+            runId: 'seat_codex',
+            taskId: 't_codex',
+            nodeId,
+            profileId: 'codex-app-server',
+            roleLabel: 'Codex 主程',
+            seatNumber: 1,
+            tool: 'codex',
+            cwd: repo,
+          },
+          {
+            runId: 'seat_anti',
+            taskId: 't_anti',
+            nodeId,
+            profileId: 'antigravity-acp',
+            roleLabel: 'Anti 联调',
+            seatNumber: 2,
+            tool: 'antigravity',
+            cwd: repo,
+          },
+        ],
+      })
+    );
+
+    const started = hub.studio.startStudioGroup({
+      roomId: room.roomId,
+      actorId: 'human',
+      tasks: [
+        { title: '模块 A 改造', deliverable: 'shared.ts', ownerRunId: 'seat_codex', reviewerRunId: 'seat_anti' },
+        { title: '模块 B 改造', deliverable: 'shared.ts', ownerRunId: 'seat_anti', reviewerRunId: 'seat_codex' },
+      ],
+    });
+    const [taskA, taskB] = started.tasks;
+    assert.ok(taskA && taskB);
+
+    // 1. 两个并发任务分别准备独立 Worktree（-b 建独立分支 + 端口租约互不冲突 + allowWrite 收敛至 worktreePath）
+    const [prepARes, prepBRes] = await Promise.all([
+      fetch(`${url}/api/rooms/${room.roomId}/studio/tasks/${taskA.taskId}/worktree/prepare`, {
+        method: 'POST',
+        headers: humanHdrs,
+        body: JSON.stringify({ repoPath: repo }),
+      }),
+      fetch(`${url}/api/rooms/${room.roomId}/studio/tasks/${taskB.taskId}/worktree/prepare`, {
+        method: 'POST',
+        headers: humanHdrs,
+        body: JSON.stringify({ repoPath: repo }),
+      }),
+    ]);
+    assert.equal(prepARes.status, 200);
+    assert.equal(prepBRes.status, 200);
+    const prepA = (await prepARes.json()) as {
+      ok: boolean;
+      task: { authScope: { allowWrite: string[] }; worktree: { worktreePath: string; branch: string; portBase: number; baseSha: string } };
+      worktree: { reused: boolean };
+    };
+    const prepB = (await prepBRes.json()) as {
+      ok: boolean;
+      task: { authScope: { allowWrite: string[] }; worktree: { worktreePath: string; branch: string; portBase: number; baseSha: string } };
+    };
+    assert.equal(prepA.worktree.reused, false);
+    assert.notEqual(prepA.task.worktree.branch, prepB.task.worktree.branch);
+    assert.notEqual(prepA.task.worktree.portBase, prepB.task.worktree.portBase);
+    assert.deepEqual(prepA.task.authScope.allowWrite, [prepA.task.worktree.worktreePath], 'allowWrite 必须收敛为独立 Worktree 目录');
+
+    const wtA = prepA.task.worktree.worktreePath;
+    const wtB = prepB.task.worktree.worktreePath;
+
+    // 2. 两任务同时修改 shared.ts -> 触发实时 Diff 与轻量 Conflict Guard 同文件冲突预警
+    writeFileSync(join(wtA, 'shared.ts'), 'export const sharedFlag = "task-A-v1";\n', 'utf8');
+    writeFileSync(join(wtB, 'shared.ts'), 'export const sharedFlag = "task-B-v1";\n', 'utf8');
+
+    const diffARes = await fetch(`${url}/api/rooms/${room.roomId}/studio/tasks/${taskA.taskId}/worktree/diff`, {
+      headers: humanHdrs,
+    });
+    assert.equal(diffARes.status, 200);
+    const diffBRes = await fetch(`${url}/api/rooms/${room.roomId}/studio/tasks/${taskB.taskId}/worktree/diff`, {
+      headers: humanHdrs,
+    });
+    assert.equal(diffBRes.status, 200);
+    const diffB = (await diffBRes.json()) as {
+      inspection: { changedFiles: string[]; diffPreview: string };
+      conflicts: Array<{ taskId: string; files: string[] }>;
+    };
+    assert.ok(diffB.inspection.changedFiles.includes('shared.ts'));
+    assert.ok(diffB.inspection.diffPreview.includes('task-B-v1'));
+    assert.ok(
+      diffB.conflicts.some((c) => c.taskId === taskA.taskId && c.files.includes('shared.ts')),
+      'Conflict Guard 必须预警 taskA 与 taskB 同时改动 shared.ts'
+    );
+
+    // 验证 workflow-graph 投影同样露出 Conflict Guard 与 Worktree 信息
+    const graphRes = await fetch(`${url}/api/rooms/${room.roomId}/workflow-graph`, { headers: humanHdrs });
+    assert.equal(graphRes.status, 200);
+    const graphJson = (await graphRes.json()) as {
+      graph: {
+        nodes: Array<{
+          taskId: string;
+          worktreeBranch?: string;
+          worktreeState?: string;
+          fileConflictPeers?: Array<{ taskId: string; files: string[] }>;
+          lastEvidencedAction?: string;
+          verifierLabel?: string;
+        }>;
+      };
+    };
+    const nodeA = graphJson.graph.nodes.find((n) => n.taskId === taskA.taskId)!;
+    assert.equal(nodeA.worktreeBranch, prepA.task.worktree.branch);
+    assert.equal(nodeA.worktreeState, 'active');
+    assert.equal(nodeA.verifierLabel, 'Anti 联调');
+    assert.ok(nodeA.lastEvidencedAction);
+    assert.ok(nodeA.fileConflictPeers?.some((p) => p.taskId === taskB.taskId && p.files.includes('shared.ts')));
+
+    // 3. 在 taskA 的 Worktree 放入 .npmrc 敏感文件 -> 交付自动三重校验拦截防外泄
+    writeFileSync(join(wtA, '.npmrc'), '//registry.npmjs.org/:_authToken=secret\n', 'utf8');
+    const secretDeliverRes = await fetch(`${url}/api/rooms/${room.roomId}/studio/tasks/${taskA.taskId}/deliver`, {
+      method: 'POST',
+      headers: humanHdrs,
+      body: JSON.stringify({ cwd: wtA, relPath: 'shared.ts', summary: '尝试带敏感文件交付', autoNotifyReviewer: false }),
+    });
+    assert.equal(secretDeliverRes.status, 400);
+    const secretErr = (await secretDeliverRes.json()) as { error: string };
+    assert.match(secretErr.error, /\.npmrc|密钥|凭据/);
+
+    // 清理 .npmrc 并提交 V1，再正常交付
+    unlinkSync(join(wtA, '.npmrc'));
+    await runGit(wtA, ['add', 'shared.ts']);
+    await runGit(wtA, ['commit', '-m', 'taskA v1']);
+    const deliverV1Res = await fetch(`${url}/api/rooms/${room.roomId}/studio/tasks/${taskA.taskId}/deliver`, {
+      method: 'POST',
+      headers: humanHdrs,
+      body: JSON.stringify({ cwd: wtA, relPath: 'shared.ts', summary: 'V1 交付', autoNotifyReviewer: false }),
+    });
+    assert.equal(deliverV1Res.status, 200);
+
+    // 4. 独立验收人退回 V1 -> 锁定原 Worktree 为 rework_reused，返工准备时复用原分支保留 V1 提交
+    const rejectRes = await fetch(`${url}/api/rooms/${room.roomId}/studio/tasks/${taskA.taskId}/review`, {
+      method: 'POST',
+      headers: humanHdrs,
+      body: JSON.stringify({
+        handoffRev: 1,
+        reviewerRunId: 'seat_anti',
+        reviewerLabel: 'Anti 联调',
+        verdict: 'rejected',
+        reproSteps: 'sharedFlag 需要补齐 V2 标记',
+        autoNotifyOwner: false,
+      }),
+    });
+    assert.equal(rejectRes.status, 200);
+    const rejected = (await rejectRes.json()) as { task: { worktree?: { state: string } } };
+    assert.equal(rejected.task.worktree?.state, 'rework_reused');
+
+    const reuseRes = await fetch(`${url}/api/rooms/${room.roomId}/studio/tasks/${taskA.taskId}/worktree/prepare`, {
+      method: 'POST',
+      headers: humanHdrs,
+      body: JSON.stringify({ repoPath: repo }),
+    });
+    assert.equal(reuseRes.status, 200);
+    const reused = (await reuseRes.json()) as { worktree: { reused: boolean; branch: string } };
+    assert.equal(reused.worktree.reused, true, '返工准备必须复用原 Worktree，绝不用 -B 覆盖');
+    assert.equal(reused.worktree.branch, prepA.task.worktree.branch);
+    const { stdout: logOut } = await runGit(wtA, ['log', '--oneline', '-n', '2']);
+    assert.match(logOut, /taskA v1/, '返工复用必须保留 V1 提交历史');
+
+    // 5. 提交 V2 -> 交付 -> 验收通过 -> 人类触发可信串行试合并（主分支已检出，产出 checked_out_handoff 绝不破坏主仓）
+    writeFileSync(join(wtA, 'shared.ts'), 'export const sharedFlag = "task-A-v2";\n', 'utf8');
+    await runGit(wtA, ['add', 'shared.ts']);
+    await runGit(wtA, ['commit', '-m', 'taskA v2']);
+    const deliverV2Res = await fetch(`${url}/api/rooms/${room.roomId}/studio/tasks/${taskA.taskId}/deliver`, {
+      method: 'POST',
+      headers: humanHdrs,
+      body: JSON.stringify({ cwd: wtA, relPath: 'shared.ts', summary: 'V2 交付', autoNotifyReviewer: false }),
+    });
+    assert.equal(deliverV2Res.status, 200);
+
+    const approveRes = await fetch(`${url}/api/rooms/${room.roomId}/studio/tasks/${taskA.taskId}/review`, {
+      method: 'POST',
+      headers: humanHdrs,
+      body: JSON.stringify({
+        handoffRev: 2,
+        reviewerRunId: 'seat_anti',
+        reviewerLabel: 'Anti 联调',
+        verdict: 'approved',
+        comment: 'V2 验收通过',
+        autoNotifyIntegration: false,
+      }),
+    });
+    assert.equal(approveRes.status, 200);
+
+    const mergeRes = await fetch(`${url}/api/rooms/${room.roomId}/studio/tasks/${taskA.taskId}/worktree/merge`, {
+      method: 'POST',
+      headers: humanHdrs,
+      body: JSON.stringify({}),
+    });
+    assert.equal(mergeRes.status, 200);
+    const mergeJson = (await mergeRes.json()) as {
+      ok: boolean;
+      merged: { mergedSha: string; deliveryMode: string };
+      task: { worktree: { state: string; mergedSha: string } };
+    };
+    assert.equal(mergeJson.merged.deliveryMode, 'checked_out_handoff');
+    assert.equal(mergeJson.task.worktree.state, 'checked_out_handoff');
+    const { stdout: readyRef } = await runGit(repo, ['rev-parse', 'refs/cockpit/ready/main']);
+    assert.equal(readyRef, mergeJson.merged.mergedSha);
+  } finally {
+    await runner.stop();
+    await hub.stop();
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('E2E-2: WorkBuddy 三阶段门禁（阶段1只读阻写 / 阶段2三重校验拦截主仓既有脏文件SHA-256串写 / 阶段3无实测证据锁定）', async () => {
+  const { dir, hub, runner, runGit, url, nodeId, humanHdrs, mcpHdrs } = await setupHubWithRunner();
+  const repo = await initTempGitRepo(runGit, 'cockpit-wb-repo2-');
+
+  try {
+    const { room } = hub.db.transaction(() =>
+      hub.rooms.openRoomInTx({
+        topic: 'WorkBuddy 三阶段门禁实测',
+        question: '验证 WorkBuddy 阶段 1/2/3 与主仓 SHA-256 防串写校验',
+        playbook: 'roundtable',
+        unsealed: true,
+        maxRounds: 4,
+        participants: [
+          {
+            runId: 'seat_wb',
+            taskId: 't_wb',
+            nodeId,
+            profileId: 'workbuddy-headless',
+            roleLabel: 'WorkBuddy',
+            seatNumber: 1,
+            tool: 'workbuddy',
+            cwd: repo,
+          },
+          {
+            runId: 'seat_codex',
+            taskId: 't_codex',
+            nodeId,
+            profileId: 'codex-app-server',
+            roleLabel: 'Codex 审核',
+            seatNumber: 2,
+            tool: 'codex',
+            cwd: repo,
+          },
+        ],
+      })
+    );
+
+    const started = hub.studio.startStudioGroup({
+      roomId: room.roomId,
+      actorId: 'human',
+      tasks: [{ title: 'WorkBuddy 代码任务', deliverable: 'wb.ts', ownerRunId: 'seat_wb', reviewerRunId: 'seat_codex' }],
+    });
+    const wbTask = started.tasks[0]!;
+
+    // 1. 默认强制进入阶段 1（readonly_review）：无写目录、禁建 Worktree、禁代码交付
+    assert.equal(wbTask.authScope.workbuddyStage, 'readonly_review');
+    assert.equal(wbTask.authScope.allowWriteDefault, false);
+    assert.deepEqual(wbTask.authScope.allowWrite, []);
+
+    const stage1Prep = await fetch(`${url}/api/rooms/${room.roomId}/studio/tasks/${wbTask.taskId}/worktree/prepare`, {
+      method: 'POST',
+      headers: humanHdrs,
+      body: JSON.stringify({ repoPath: repo }),
+    });
+    assert.equal(stage1Prep.status, 400);
+
+    const stage1Deliver = await fetch(`${url}/api/rooms/${room.roomId}/studio/tasks/${wbTask.taskId}/deliver`, {
+      method: 'POST',
+      headers: humanHdrs,
+      body: JSON.stringify({ cwd: repo, relPath: 'app.ts', summary: '阶段1越权交付' }),
+    });
+    assert.equal(stage1Deliver.status, 400);
+    const stage1Err = (await stage1Deliver.json()) as { error: string };
+    assert.match(stage1Err.error, /阶段 1|只读评审/);
+
+    // 2. 非人类 MCP 禁止切换阶段（403）；人类无四项本地实测证据强开阶段 3 被 fail-closed 拦截（400）
+    const mcpToggle = await fetch(`${url}/api/rooms/${room.roomId}/studio/tasks/${wbTask.taskId}/workbuddy-stage`, {
+      method: 'POST',
+      headers: mcpHdrs,
+      body: JSON.stringify({ stage: 'semi_auto_manual_cwd' }),
+    });
+    assert.equal(mcpToggle.status, 403);
+
+    const stage3NoEvidence = await fetch(`${url}/api/rooms/${room.roomId}/studio/tasks/${wbTask.taskId}/workbuddy-stage`, {
+      method: 'POST',
+      headers: humanHdrs,
+      body: JSON.stringify({ stage: 'isolated_auto' }),
+    });
+    assert.equal(stage3NoEvidence.status, 400);
+    const s3Err = (await stage3NoEvidence.json()) as { error: string };
+    assert.match(s3Err.error, /阶段 3|NOT_RUN/);
+
+    // 3. 人工切至阶段 2（semi_auto_manual_cwd），并在主仓人为制造既有脏文件 primary-dirty.ts
+    const stage2Res = await fetch(`${url}/api/rooms/${room.roomId}/studio/tasks/${wbTask.taskId}/workbuddy-stage`, {
+      method: 'POST',
+      headers: humanHdrs,
+      body: JSON.stringify({ stage: 'semi_auto_manual_cwd' }),
+    });
+    assert.equal(stage2Res.status, 200);
+
+    const primaryDirtyPath = join(repo, 'primary-dirty.ts');
+    writeFileSync(primaryDirtyPath, 'export const baseline = "human-wip-v1";\n', 'utf8');
+
+    const prepRes = await fetch(`${url}/api/rooms/${room.roomId}/studio/tasks/${wbTask.taskId}/worktree/prepare`, {
+      method: 'POST',
+      headers: humanHdrs,
+      body: JSON.stringify({ repoPath: repo }),
+    });
+    assert.equal(prepRes.status, 200);
+    const prepJson = (await prepRes.json()) as {
+      task: { worktree: { worktreePath: string; primaryBaseline?: { dirtyFiles: string[] } } };
+    };
+    const wbWt = prepJson.task.worktree.worktreePath;
+    assert.ok(prepJson.task.worktree.primaryBaseline?.dirtyFiles.includes('primary-dirty.ts'));
+
+    // 4. 模拟 WorkBuddy 在 worktree 改 wb.ts 的同时，又误改了主仓原本已脏的 primary-dirty.ts
+    writeFileSync(join(wbWt, 'wb.ts'), 'export const wbFeature = true;\n', 'utf8');
+    writeFileSync(primaryDirtyPath, 'export const baseline = "WORKBUDDY-CROSS-WRITE";\n', 'utf8');
+
+    // 交付自动触发三重校验 -> 必须识别 SHA-256 漂移拦截交付，并完整保留主仓现场绝不自动回滚！
+    const tamperedDeliver = await fetch(`${url}/api/rooms/${room.roomId}/studio/tasks/${wbTask.taskId}/deliver`, {
+      method: 'POST',
+      headers: humanHdrs,
+      body: JSON.stringify({ cwd: wbWt, relPath: 'wb.ts', summary: '带主仓串写交付', autoNotifyReviewer: false }),
+    });
+    assert.equal(tamperedDeliver.status, 400);
+    const tamperedErr = (await tamperedDeliver.json()) as { error: string };
+    assert.match(tamperedErr.error, /主仓防串写|SHA-256|primary-dirty\.ts/);
+    assert.equal(
+      readFileSync(primaryDirtyPath, 'utf8'),
+      'export const baseline = "WORKBUDDY-CROSS-WRITE";\n',
+      '防串写告警必须保留主仓现场，绝不自动回滚'
+    );
+    assert.equal(hub.studio.getTask(wbTask.taskId)?.worktree?.state, 'primary_tampered');
+
+    // 5. 人工将主仓恢复到基线后，再次交付应放行并恢复 active 状态
+    writeFileSync(primaryDirtyPath, 'export const baseline = "human-wip-v1";\n', 'utf8');
+    const cleanDeliver = await fetch(`${url}/api/rooms/${room.roomId}/studio/tasks/${wbTask.taskId}/deliver`, {
+      method: 'POST',
+      headers: humanHdrs,
+      body: JSON.stringify({ cwd: wbWt, relPath: 'wb.ts', summary: '主仓复核干净后交付', autoNotifyReviewer: false }),
+    });
+    assert.equal(cleanDeliver.status, 200);
+    assert.equal(hub.studio.getTask(wbTask.taskId)?.worktree?.state, 'active');
+    assert.ok(existsSync(join(wbWt, 'wb.ts')));
+  } finally {
+    await runner.stop();
+    await hub.stop();
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('E2E-3: M12/M14 “派发后回执丢失”验收剧本——保留原请求不盲目重发，任务卡显示负责人/核验人/最后有证据动作，独立任务照常推进', async () => {
+  const { dir, hub, runner, url, nodeId, humanHdrs } = await setupHubWithRunner();
+  try {
+    const { room } = hub.db.transaction(() =>
+      hub.rooms.openRoomInTx({
+        topic: 'M14 回执丢失验收剧本',
+        question: '验证回执超时保留原请求且独立任务照常推进',
+        playbook: 'roundtable',
+        unsealed: true,
+        maxRounds: 4,
+        participants: [
+          {
+            runId: 'seat_a',
+            taskId: 't_a',
+            nodeId,
+            profileId: 'codex-app-server',
+            roleLabel: 'Codex A',
+            seatNumber: 1,
+            tool: 'codex',
+          },
+          {
+            runId: 'seat_b',
+            taskId: 't_b',
+            nodeId,
+            profileId: 'antigravity-acp',
+            roleLabel: 'Anti B',
+            seatNumber: 2,
+            tool: 'antigravity',
+          },
+        ],
+      })
+    );
+
+    const started = hub.studio.startStudioGroup({
+      roomId: room.roomId,
+      actorId: 'human',
+      tasks: [
+        { title: '任务 A（回执超时）', deliverable: 'a.ts', ownerRunId: 'seat_a', reviewerRunId: 'seat_b' },
+        { title: '任务 B（独立并行）', deliverable: 'b.ts', ownerRunId: 'seat_b', reviewerRunId: 'seat_a' },
+      ],
+    });
+    const [taskA, taskB] = started.tasks;
+
+    // 写入一条与 taskA 绑定的 timeout_needs_review 待核对原单（模拟派发后回执丢失）
+    const now = Date.now();
+    hub.db.db
+      .prepare(
+        `INSERT INTO room_relay_queue (
+          relay_id, room_id, group_id, task_id, from_run_id, from_label, to_run_id, to_label,
+          target_node_id, target_tool, target_session_id, kind, status, idempotency_key,
+          content, error_reason, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        'rly_lost_receipt_01',
+        room.roomId,
+        started.group.groupId,
+        taskA!.taskId,
+        'human',
+        '你（操作者）',
+        'seat_a',
+        'Codex A',
+        nodeId,
+        'codex',
+        'sess_a',
+        'dispatch_task',
+        'timeout_needs_review',
+        'idem_lost_01',
+        '执行任务 A',
+        '派发后 180s 未收到终态回执，已保留原单并锁该席位防盲目重发',
+        now,
+        now
+      );
+
+    const graphRes = await fetch(`${url}/api/rooms/${room.roomId}/workflow-graph`, { headers: humanHdrs });
+    assert.equal(graphRes.status, 200);
+    const { graph } = (await graphRes.json()) as {
+      graph: {
+        nodes: Array<{
+          taskId: string;
+          ownerLabel: string;
+          verifierLabel?: string;
+          needsReviewRelayId?: string;
+          lastEvidencedAction?: string;
+          state: string;
+        }>;
+        customerDigest: {
+          activeBlockers: Array<{ targetId: string; scope: string }>;
+        };
+      };
+    };
+
+    const nA = graph.nodes.find((n) => n.taskId === taskA!.taskId)!;
+    const nB = graph.nodes.find((n) => n.taskId === taskB!.taskId)!;
+
+    assert.equal(nA.ownerLabel, 'Codex A');
+    assert.equal(nA.verifierLabel, 'Anti B');
+    assert.equal(nA.needsReviewRelayId, 'rly_lost_receipt_01');
+    assert.match(nA.lastEvidencedAction ?? '', /rly_lost_receipt_01/);
+    assert.ok(graph.customerDigest.activeBlockers.some((b) => b.targetId === 'rly_lost_receipt_01' && b.scope === 'seat_lock'));
+    // 独立任务 B 不受任何牵连，保持 running 照常推进
+    assert.equal(nB.state, 'running');
+    assert.equal(nB.needsReviewRelayId, undefined);
+  } finally {
+    await runner.stop();
+    await hub.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('E2E-4: 结案房间看门狗不再空响 + DSH 主脑提示词包含参谋长/原意保真/禁过早硬拆题红线', () => {
+  const now = Date.now();
+  const baseRoom = {
+    roomId: 'room_delivered_test',
+    topic: '已交付测试房',
+    question: '大家发散讨论一下',
+    playbook: 'roundtable' as const,
+    status: 'active' as const,
+    topicStage: 'delivered' as const,
+    maxRounds: 6,
+    currentRound: 2,
+    artifactRevision: 'v1',
+    activeSpeakerRunId: 'seat_1',
+    participants: [
+      {
+        runId: 'seat_1',
+        taskId: 't1',
+        nodeId: 'local-win11',
+        profileId: 'codex-app-server',
+        roleLabel: 'Codex',
+        tool: 'codex' as const,
+      },
+    ],
+    dissentNotes: [],
+    sealedRoundOne: false,
+    spentUsd: 0,
+    reservedUsd: 0,
+    deadlineAt: now + 600_000,
+    revision: 1,
+    createdAt: now - 300_000,
+    updatedAt: now - 180_000,
+  };
+
+  const decision = evaluateRoomStallWatchdog({
+    room: baseRoom,
+    now,
+    thresholdMs: 90_000,
+    cooldownMs: 300_000,
+    maxConsecutive: 2,
+    isDrivingDiscussion: false,
+    hasInFlightOrQueuedRelay: false,
+    hasPendingTurnRequest: false,
+    hasPendingBrainRequest: false,
+    hasPendingHumanApproval: false,
+    tasks: [],
+    closureReady: false,
+    lastActivityAt: now - 180_000,
+    lastWorkerProgressAt: now - 180_000,
+    recentWatchdogRequests: [],
+    alreadyEscalatedAfterProgress: false,
+  });
+  assert.equal(decision.shouldTrigger, false, 'topicStage=delivered 时看门狗绝不能空唤醒主脑');
+
+  const prompt = buildRoomBrainPrompt({
+    room: { ...baseRoom, topicStage: 'discussing' },
+    triggerKind: 'human_chat',
+    userMessage: '方向反了吧，大家讨论一下，思维发散点',
+    tasks: [],
+    relays: [],
+    turns: [],
+    hasPendingDraft: false,
+  });
+  assert.match(prompt, /参谋长 \/ 场控管家/);
+  assert.match(prompt, /原意保真红线/);
+  assert.match(prompt, /禁止过早硬拆题/);
+});
+
+test('E2E-5: 方案 B 安全重启 Codex 释放锁——HTTP 人工鉴权 + 防抢锁延迟重试 + DSH 显式指令守卫', async () => {
+  const { dir, hub, runner, url, nodeId, humanHdrs } = await setupHubWithRunner();
+  try {
+    const { room } = hub.db.transaction(() =>
+      hub.rooms.openRoomInTx({
+        topic: 'Codex 静态锁释放验证',
+        question: '验证安全释放 Codex 桌面端写锁',
+        playbook: 'roundtable',
+        unsealed: true,
+        maxRounds: 4,
+        participants: [
+          {
+            runId: 'seat_codex',
+            taskId: 't_c',
+            nodeId,
+            profileId: 'codex-app-server',
+            roleLabel: 'Codex 主程',
+            seatNumber: 1,
+            tool: 'codex',
+            sourceSessionId: 'sess_codex_lock_1',
+            actualSessionId: 'sess_codex_lock_1',
+          },
+          {
+            runId: 'seat_anti',
+            taskId: 't_a',
+            nodeId,
+            profileId: 'antigravity-acp',
+            roleLabel: 'Anti 联调',
+            seatNumber: 2,
+            tool: 'antigravity',
+          },
+        ],
+      })
+    );
+
+    // 写入一条预检阶段被 [SESSION_LOCKED] 卡在 timeout_needs_review 的 Codex 单（无 native_request_id）
+    const now = Date.now();
+    hub.db.db
+      .prepare(
+        `INSERT INTO room_relay_queue (
+          relay_id, room_id, from_run_id, from_label, to_run_id, to_label,
+          target_node_id, target_tool, target_session_id, kind, status, idempotency_key,
+          content, error_reason, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        'rly_codex_locked_1',
+        room.roomId,
+        'human',
+        '你（操作者）',
+        'seat_codex',
+        'Codex 主程',
+        nodeId,
+        'codex',
+        'sess_codex_lock_1',
+        'mention_handoff',
+        'timeout_needs_review',
+        'idem_codex_lock_1',
+        '请检查配置文件',
+        '[SESSION_LOCKED] 目标 Codex 桌面端会话已被占用',
+        now,
+        now
+      );
+
+    // 1. 非人工请求必须 403 拒绝
+    const unauthRes = await fetch(`${url}/api/rooms/${room.roomId}/codex/release-locks`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ relayId: 'rly_codex_locked_1' }),
+    });
+    assert.equal(unauthRes.status, 403);
+
+    // 2. Stub callNodeRpc 捕获参数与返回，不触碰真实桌面进程
+    const capturedCalls: Array<{ nodeId: string; method: string; params: Record<string, unknown> }> = [];
+    const origCallNodeRpc = hub.callNodeRpc.bind(hub);
+    (hub as unknown as { callNodeRpc: typeof hub.callNodeRpc }).callNodeRpc = (async (
+      nId: string,
+      method: Parameters<typeof hub.callNodeRpc>[1],
+      params: Record<string, unknown>,
+      timeoutMs?: number,
+      binding?: Parameters<typeof hub.callNodeRpc>[4]
+    ) => {
+      capturedCalls.push({ nodeId: nId, method, params });
+      if (method === 'codex.restartDesktop') {
+        return {
+          ok: true,
+          lockedBefore: 5,
+          lockedAfter: 0,
+          releasedLockCount: 5,
+          targetUnlocked: true,
+          stoppedPids: [12345],
+          relaunched: false,
+          relaunchScheduled: Boolean(params.relaunchDelayMs),
+          appId: 'OpenAI.Codex_2p2nqsd0c76g0!App',
+        };
+      }
+      if (method === 'sessions.send') {
+        return { ok: true, reply: '重试已送达' };
+      }
+      return origCallNodeRpc(nId, method, params, timeoutMs, binding);
+    }) as typeof hub.callNodeRpc;
+
+    // 3. 人工点击「重启 Codex 释放锁并重试」
+    const okRes = await fetch(`${url}/api/rooms/${room.roomId}/codex/release-locks`, {
+      method: 'POST',
+      headers: { ...humanHdrs, 'content-type': 'application/json' },
+      body: JSON.stringify({ relayId: 'rly_codex_locked_1' }),
+    });
+    assert.equal(okRes.status, 200);
+    const body = (await okRes.json()) as {
+      ok: boolean;
+      summary: string;
+      retriedRelayId?: string;
+      result?: { releasedLockCount: number; relaunchScheduled: boolean };
+    };
+    assert.equal(body.ok, true);
+    assert.ok(body.retriedRelayId, '预检写锁旧单应自动核清并创建重试新单');
+    assert.equal(body.result?.releasedLockCount, 5);
+    assert.equal(body.result?.relaunchScheduled, true);
+
+    const restartCall = capturedCalls.find((c) => c.method === 'codex.restartDesktop');
+    assert.ok(restartCall);
+    assert.equal(restartCall.params.targetSessionId, 'sess_codex_lock_1');
+    assert.equal(restartCall.params.relaunchDelayMs, 2200, '存在重试任务时必须启用 2.2s 防抢锁延迟重开');
+
+    const oldRow = hub.db.db
+      .prepare('SELECT status FROM room_relay_queue WHERE relay_id = ?')
+      .get('rly_codex_locked_1') as { status?: string } | undefined;
+    assert.equal(oldRow?.status, 'failed', '旧单应保留记录并核清为 failed');
+
+    const turns = hub.rooms.getTurns(room.roomId);
+    assert.ok(
+      turns.some((t) => t.speakerRunId === 'system:codex_unlock' && t.content.includes('已安全释放 Codex 桌面端缓存锁')),
+      '群聊时间线应记录释放锁回执'
+    );
+
+    // 4. DSH 主脑动作守卫：watchdog 或无明确重启语句必须被拒，仅人工明确下令才放行
+    const execAction = (
+      hub as unknown as {
+        executeBrainAction: (
+          rm: typeof room,
+          req: { triggerKind: string; userMessage?: string },
+          action: { type: 'restart_codex_desktop'; targetSessionId?: string }
+        ) => Promise<{ ok: boolean; error?: string }>;
+      }
+    ).executeBrainAction.bind(hub);
+
+    const watchdogReceipt = await execAction(
+      room,
+      { triggerKind: 'watchdog_stall', userMessage: '重启 Codex 释放锁' },
+      { type: 'restart_codex_desktop' }
+    );
+    assert.equal(watchdogReceipt.ok, false);
+    assert.equal(watchdogReceipt.error, 'forbidden');
+
+    const ambiguousHuman = await execAction(
+      room,
+      { triggerKind: 'human_chat', userMessage: 'Codex 好像又卡住了，怎么回事？' },
+      { type: 'restart_codex_desktop' }
+    );
+    assert.equal(ambiguousHuman.ok, false);
+    assert.equal(ambiguousHuman.error, 'forbidden');
+
+    const explicitHuman = await execAction(
+      room,
+      { triggerKind: 'human_chat', userMessage: '帮我重启 Codex 释放锁' },
+      { type: 'restart_codex_desktop', targetSessionId: 'sess_codex_lock_1' }
+    );
+    assert.equal(explicitHuman.ok, true);
+  } finally {
+    await runner.stop();
+    await hub.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

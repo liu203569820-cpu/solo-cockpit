@@ -1,0 +1,10 @@
+{
+  "display_name": "DSH Bridge",
+  "description": "串行投递 DSH 多机联调消息到 Antigravity 桌面原会话（官方 agentapi + Stop Hook 闭环）",
+  "command": "{{NODE_SHORT_EXE}}",
+  "args": ["worker.mjs"],
+  "restart_policy": "always",
+  "agent_permissions": {
+    "allows_user_interactions": false
+  }
+}

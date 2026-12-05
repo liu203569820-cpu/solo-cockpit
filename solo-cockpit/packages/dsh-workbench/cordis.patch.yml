@@ -1,0 +1,4 @@
+# 把 solo-cockpit 多机多 Agent 联调工作台挂载到 DeepSeek Harness 桌面 profile。
+- insert:
+    - id: solo-cockpit-workbench
+      name: '@solo-cockpit/dsh-workbench'

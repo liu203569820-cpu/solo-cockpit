@@ -1,0 +1,11 @@
+{
+  "dsh-bridge-stop": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./sidecars/dsh-bridge/stop-hook.mjs",
+        "timeout": 15
+      }
+    ]
+  }
+}

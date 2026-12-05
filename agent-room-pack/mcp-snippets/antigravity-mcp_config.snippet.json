@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "agent-room": {
+      "command": "{{NODE_EXE_SLASH}}",
+      "args": [
+        "{{SOLO_COCKPIT_SLASH}}/apps/hub/dist/agent-room-mcp.js"
+      ]
+    }
+  }
+}

@@ -1,0 +1,4 @@
+[mcp_servers.agent-room]
+command = "{{NODE_EXE_SLASH}}"
+args = ["{{SOLO_COCKPIT_SLASH}}/apps/hub/dist/agent-room-mcp.js"]
+tool_timeout_sec = 240

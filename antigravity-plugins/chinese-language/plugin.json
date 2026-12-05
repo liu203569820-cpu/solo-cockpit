@@ -1,0 +1,5 @@
+{
+  "name": "chinese-language",
+  "displayName": "中文优先规则",
+  "description": "要求 AI 助手在所有对话、思考说明、任务计划、文档及代码注释中默认使用简体中文。"
+}
