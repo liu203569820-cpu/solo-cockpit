@@ -107,14 +107,24 @@
       "sha256": "02cc428d3b069cb9b0daaca8dce4e81bddda12a93d6fbd22b0114862256dffd7"
     },
     {
+      "path": "docs/session-picker.png",
+      "bytes": 53532,
+      "sha256": "ee2eb7ef5c6c6b36a8153ece6a7f040d0493574b06fd94bf329e653f3c1bb2d5"
+    },
+    {
+      "path": "docs/workflow-lanes.png",
+      "bytes": 57212,
+      "sha256": "a7f6b61bd170908ce824511a317ec9b25d9c1757bd55071c1597286afb0497bc"
+    },
+    {
       "path": "LICENSE",
       "bytes": 11358,
       "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
     },
     {
       "path": "README.md",
-      "bytes": 5318,
-      "sha256": "7dffe9276a0a859171133b6bbb86877bba632ad1abc03055b55154aca49de300"
+      "bytes": 6190,
+      "sha256": "b7bf959a7fc7206ff0c56973180323e4efd0badad77ec41085442dd767228480"
     },
     {
       "path": "setup/deploy.ps1",
