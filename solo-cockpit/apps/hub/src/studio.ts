@@ -1090,15 +1090,118 @@ export class StudioEngine {
   public reassignTask(params: {
     roomId: string;
     taskId: string;
-    ownerRunId: string;
+    ownerRunId?: string;
+    reviewerRunId?: string;
+    allowWrite?: string[];
     actorLabel: string;
   }): StudioTaskRecord {
     const room = this.rooms.getRoom(params.roomId);
     if (!room) throw new Error(`讨论组 ${params.roomId} 不存在`);
     const task = this.getTask(params.taskId);
     if (!task || task.roomId !== params.roomId) throw new Error(`任务卡 ${params.taskId} 不存在`);
-    const nextOwner = room.participants.find((p) => p.runId === params.ownerRunId);
-    if (!nextOwner) throw new Error(`目标成员 ${params.ownerRunId} 不存在`);
+
+    const resolveMember = (raw?: string): RoomParticipant | undefined => {
+      const key = String(raw ?? '').trim();
+      if (!key) return undefined;
+      return (
+        room.participants.find((p) => p.runId === key) ??
+        room.participants.find((p) => p.roleLabel.trim().toLowerCase() === key.toLowerCase()) ??
+        room.participants.find((p) => (p.sessionTitle ?? '').trim().toLowerCase() === key.toLowerCase())
+      );
+    };
+
+    const hasOwnerInput = Boolean(params.ownerRunId && params.ownerRunId.trim());
+    const hasReviewerInput = Boolean(params.reviewerRunId && params.reviewerRunId.trim());
+    const hasAllowWriteInput = Array.isArray(params.allowWrite);
+    if (!hasOwnerInput && !hasReviewerInput && !hasAllowWriteInput) {
+      throw new Error('请至少指定新负责人、新独立验收人或授权写目录中的一项');
+    }
+
+    const nextOwner = hasOwnerInput
+      ? resolveMember(params.ownerRunId)
+      : room.participants.find((p) => p.runId === task.ownerRunId);
+    if (!nextOwner) {
+      throw new Error(`目标成员 ${params.ownerRunId ?? task.ownerRunId} 不存在`);
+    }
+    const ownerChanged = nextOwner.runId !== task.ownerRunId;
+
+    // 联动 1：独立验收人自动避让自审、避让离线成员，并支持显式改派验收人
+    let nextReviewer: RoomParticipant | undefined;
+    let reviewerAutoAdjusted = false;
+    if (hasReviewerInput) {
+      nextReviewer = resolveMember(params.reviewerRunId);
+      if (!nextReviewer) throw new Error(`目标验收人 ${params.reviewerRunId} 不存在`);
+      if (nextReviewer.runId === nextOwner.runId) {
+        throw new Error('禁止自审：验收人不能与任务负责人为同一成员');
+      }
+    } else {
+      const existingReviewer = task.reviewerRunId
+        ? room.participants.find((p) => p.runId === task.reviewerRunId)
+        : undefined;
+      const mustReassignReviewer =
+        !existingReviewer ||
+        existingReviewer.runId === nextOwner.runId ||
+        (ownerChanged && existingReviewer.online === false);
+      if (mustReassignReviewer) {
+        // 优先挑选在线且既非新负责人也非旧负责人的独立成员，避免改派后立即撞车或再派给离线席位
+        nextReviewer =
+          room.participants.find(
+            (p) => p.runId !== nextOwner.runId && p.runId !== task.ownerRunId && p.online !== false
+          ) ??
+          room.participants.find((p) => p.runId !== nextOwner.runId && p.online !== false) ??
+          this.pickDistinctReviewer(room.participants, nextOwner.runId);
+        reviewerAutoAdjusted = Boolean(nextReviewer && nextReviewer.runId !== task.reviewerRunId);
+      } else {
+        nextReviewer = existingReviewer;
+      }
+    }
+    const reviewerChanged = Boolean(nextReviewer && nextReviewer.runId !== task.reviewerRunId);
+
+    const explicitDirs = params.allowWrite
+      ? Array.from(new Set(params.allowWrite.map((d) => d.trim()).filter(Boolean)))
+      : undefined;
+    let nextAuthScope = task.authScope;
+    let authScopeUpdated = false;
+    if (ownerChanged || explicitDirs) {
+      const defaults = resolveMemberDefaults(nextOwner);
+      nextAuthScope = this.buildEnforcedAuthScope(nextOwner, {
+        ...task.authScope,
+        allowWrite: explicitDirs ?? task.authScope.allowWrite,
+        allowWriteDefault: defaults.allowWriteDefault && (explicitDirs ? explicitDirs.length > 0 : task.authScope.allowWriteDefault),
+        allowCmdDefault: defaults.allowCmdDefault && task.authScope.allowCmdDefault,
+        allowCmd: defaults.allowCmdDefault && task.authScope.allowCmdDefault ? task.authScope.allowCmd : [],
+        workbuddyStage: ownerChanged ? undefined : task.authScope.workbuddyStage,
+      });
+      authScopeUpdated =
+        JSON.stringify(nextAuthScope.allowWrite) !== JSON.stringify(task.authScope.allowWrite) ||
+        nextAuthScope.allowWriteDefault !== task.authScope.allowWriteDefault;
+    }
+
+    // 联动 3：若原卡仅因旧负责人的 allow_write 缺失阻塞，且新权限已具备可写目录，同步解除该写权阻塞
+    const writeBlockedBefore = Boolean(
+      task.blocked && /allow_write|授权写目录|只读|禁止直接写入/.test(task.blockedReason ?? '')
+    );
+    const shouldClearWriteBlock = writeBlockedBefore && nextAuthScope.allowWrite.length > 0;
+
+    const changeParts: string[] = [];
+    if (ownerChanged) {
+      changeParts.push(`负责人由 ${task.ownerLabel} 改派为 ${nextOwner.roleLabel}`);
+    }
+    if (reviewerChanged && nextReviewer) {
+      changeParts.push(
+        reviewerAutoAdjusted
+          ? `独立验收人自动联动调整为 ${nextReviewer.roleLabel}（防自审/避离线）`
+          : `独立验收人由 ${task.reviewerLabel ?? '未指定'} 改派为 ${nextReviewer.roleLabel}`
+      );
+    }
+    if (authScopeUpdated) {
+      changeParts.push(
+        nextAuthScope.allowWrite.length > 0
+          ? `已联动同步授权写目录（${nextAuthScope.allowWrite.join('、')}）`
+          : '已按新负责人安全策略同步为只读权限'
+      );
+    }
+    const changeSummary = changeParts.join('；') || `已确认任务卡负责人 ${nextOwner.roleLabel}`;
 
     const now = Date.now();
     const events: EventRecord[] = [];
@@ -1109,6 +1212,11 @@ export class StudioEngine {
         ownerLabel: nextOwner.roleLabel,
         ownerTool: nextOwner.tool,
         ownerNodeId: nextOwner.nodeId,
+        reviewerRunId: nextReviewer?.runId,
+        reviewerLabel: nextReviewer?.roleLabel,
+        authScope: nextAuthScope,
+        blocked: shouldClearWriteBlock ? false : task.blocked,
+        blockedReason: shouldClearWriteBlock ? undefined : task.blockedReason,
         revision: task.revision + 1,
         updatedAt: now,
         timeline: [
@@ -1117,7 +1225,7 @@ export class StudioEngine {
             entryId: randomId('tl', 5),
             kind: 'created',
             actorLabel: params.actorLabel,
-            summary: `负责人由 ${task.ownerLabel} 改派为 ${nextOwner.roleLabel}`,
+            summary: changeSummary,
             ts: now,
           },
         ],
@@ -1128,7 +1236,14 @@ export class StudioEngine {
           roomId: params.roomId,
           taskId: task.taskId,
           kind: 'system.notice',
-          body: { notice: `任务卡「${task.title}」改派为 ${nextOwner.roleLabel}` },
+          body: {
+            studioTaskUpdated: true,
+            taskId: task.taskId,
+            ownerRunId: out.ownerRunId,
+            reviewerRunId: out.reviewerRunId,
+            allowWrite: out.authScope.allowWrite,
+            notice: `任务卡「${task.title}」已联动更新：${changeSummary}`,
+          },
           causedBy: params.actorLabel,
           ts: now,
         })

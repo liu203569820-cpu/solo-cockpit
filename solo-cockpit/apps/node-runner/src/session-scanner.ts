@@ -770,23 +770,14 @@ export function isCodexWriterLocked(sessionId: string): boolean {
   }
 }
 
-/** 根据 rollout 末尾文本、修改时间与锁状态判断 Codex 会话是否正在运行（不强依赖单线程 .lock 文件，兼容新版 .coordination.lock） */
-export function detectCodexRunningFromTail(
-  tailText: string,
-  mtimeMs: number,
-  hasPerThreadLock: boolean,
-  nowMs = Date.now()
-): boolean {
-  const lines = tailText.split(/\r?\n/).filter(Boolean);
-  let lastLifecycle: 'started' | 'ended' | null = null;
+function latestCodexLifecycle(lines: string[]): 'started' | 'ended' | null {
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i]!;
     if (line.includes('"task_complete"') || line.includes('"turn_aborted"')) {
       try {
         const obj = JSON.parse(line) as { type?: string; payload?: { type?: string } };
         if (obj.type === 'event_msg' && (obj.payload?.type === 'task_complete' || obj.payload?.type === 'turn_aborted')) {
-          lastLifecycle = 'ended';
-          break;
+          return 'ended';
         }
       } catch {
         // ignore
@@ -795,14 +786,45 @@ export function detectCodexRunningFromTail(
       try {
         const obj = JSON.parse(line) as { type?: string; payload?: { type?: string } };
         if (obj.type === 'event_msg' && obj.payload?.type === 'task_started') {
-          lastLifecycle = 'started';
-          break;
+          return 'started';
         }
       } catch {
         // ignore
       }
     }
   }
+  return null;
+}
+
+/** Only a terminal lifecycle event is sufficient evidence for unattended recovery. */
+export function haveCodexLocksFinished(ids: string[], codexDir = join(homedir(), '.codex')): boolean {
+  if (!ids.length) return false;
+  let db: DatabaseSync | undefined;
+  try {
+    db = new DatabaseSync(join(codexDir, 'state_5.sqlite'), { readOnly: true });
+    const query = db.prepare('SELECT rollout_path FROM threads WHERE id = ?');
+    return ids.every(id => {
+      const row = query.get(id);
+      if (typeof row?.rollout_path !== 'string') return false;
+      const file = stripWinExtendedPrefix(row.rollout_path);
+      const size = statSync(file).size;
+      return latestCodexLifecycle(readTailLines(file, size, 64 * 1024).lines) === 'ended';
+    });
+  } catch {
+    return false;
+  } finally {
+    db?.close();
+  }
+}
+
+/** 根据 rollout 末尾文本、修改时间与锁状态判断 Codex 会话是否正在运行（不强依赖单线程 .lock 文件，兼容新版 .coordination.lock） */
+export function detectCodexRunningFromTail(
+  tailText: string,
+  mtimeMs: number,
+  hasPerThreadLock: boolean,
+  nowMs = Date.now()
+): boolean {
+  const lastLifecycle = latestCodexLifecycle(tailText.split(/\r?\n/));
   if (lastLifecycle === 'ended') return false;
   const ageMs = Math.max(0, nowMs - mtimeMs);
   if (lastLifecycle === 'started') {

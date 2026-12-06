@@ -527,12 +527,16 @@ export function StudioBoard({
                 <div className="flex items-center gap-1.5 flex-wrap">
                   <span style={{ color: 'var(--muted)' }}>改派负责人：</span>
                   <select
+                    aria-label="改派负责人"
                     value={t.ownerRunId}
                     onChange={(e) => {
                       const nextOwner = e.target.value;
                       void runAction(`reassign:${t.taskId}`, async () => {
-                        await reassignStudioTask(roomId, t.taskId, nextOwner);
-                        onToast('ok', '已改派任务负责人');
+                        const res = await reassignStudioTask(roomId, t.taskId, { ownerRunId: nextOwner });
+                        onToast(
+                          'ok',
+                          `已联动改派：负责人 ${res.task.ownerLabel} · 验收人 ${res.task.reviewerLabel ?? '待指定'}`
+                        );
                       });
                     }}
                     className="rounded border px-1.5 py-0.5 text-[11px]"
@@ -543,6 +547,31 @@ export function StudioBoard({
                         {p.roleLabel}
                       </option>
                     ))}
+                  </select>
+                  <span style={{ color: 'var(--muted)' }}>改派验收人：</span>
+                  <select
+                    aria-label="改派验收人"
+                    value={t.reviewerRunId ?? ''}
+                    onChange={(e) => {
+                      const nextReviewer = e.target.value;
+                      if (!nextReviewer) return;
+                      void runAction(`reassign-reviewer:${t.taskId}`, async () => {
+                        const res = await reassignStudioTask(roomId, t.taskId, { reviewerRunId: nextReviewer });
+                        onToast('ok', `已将独立验收人调整为 ${res.task.reviewerLabel ?? nextReviewer}`);
+                      });
+                    }}
+                    className="rounded border px-1.5 py-0.5 text-[11px]"
+                    style={{ background: 'var(--bg)', borderColor: 'var(--border)', color: 'var(--text)' }}
+                  >
+                    {!t.reviewerRunId && <option value="">选择独立验收人</option>}
+                    {participants
+                      .filter((p) => p.runId !== t.ownerRunId)
+                      .map((p) => (
+                        <option key={p.runId} value={p.runId}>
+                          {p.roleLabel}
+                          {p.online === false ? '（离线）' : ''}
+                        </option>
+                      ))}
                   </select>
                   <button
                     type="button"
@@ -1622,7 +1651,7 @@ export function StudioBoard({
   return (
     <section
       data-testid="studio-board"
-      className="cq-studio-board border-b px-4 py-2.5 space-y-2 shrink-0 max-h-[52vh] overflow-y-auto"
+      className="cq-studio-board border-t border-b px-4 py-2.5 space-y-2 shrink-0 max-h-[46vh] overflow-y-auto"
       style={{ background: 'var(--panel)', borderColor: 'var(--border)' }}
     >
       {/* 顶条：整组 INTEGRATED 口径 + 单卡进度 + 拟分工草案/拆单/整合联测 */}

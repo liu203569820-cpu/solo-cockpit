@@ -29,6 +29,10 @@ Codex 已经跟你改了半天代码，Antigravity 也在另一个窗口里看�
 | “窗口断了，到底是没执行，还是执行完没回群？” | 按原请求和原会话查最后一条有证据的动作。如果终态仍不清楚，保留待核对记录，避免把同一份工作再派一次。 |
 | “两个 AI 在改同一个仓库，我想先看差异。” | 代码任务可以绑定独立 Git 工作树，在工作室查看改动及归属，再决定是否接收。具体写入范围取决于执行端的能力与任务授权。 |
 
+工作室支持分别改派负责人和独立验收人。若把任务交给原验收人，工作台会选择另一位成员复核，并刷新执行泳道。改派沿用任务已获准的写目录，新的工作目录需由操作者明确授权。
+
+Codex 原会话被写锁占用时，默认由操作者决定是否重启桌面客户端。Windows 使用者可在启动 Runner 前设置 `COCKPIT_AUTO_RELEASE_CODEX_LOCK=1`，允许 Runner 在完成空闲状态检查后尝试一次重启并重连。
+
 ## 和 Orca 怎么选
 
 这里比较的是 **stablyai/orca**。Orca 自身也是桌面开发环境，支持终端 Agent、Git 工作树、差异审阅和桌面应用操作。它的典型用法是给并行编码任务分配工作树，各自启动 Agent，再集中看改动。[Orca 项目](https://github.com/stablyai/orca) · [Orca 的首次工作会话](https://github.com/stablyai/orca/blob/main/docs/site/content/docs/first-session.mdx)

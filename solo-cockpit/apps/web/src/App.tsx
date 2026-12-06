@@ -700,11 +700,14 @@ export function App() {
   const [viewportWidth, setViewportWidth] = useState<number>(() => (typeof window !== 'undefined' ? window.innerWidth : 1440));
   const [highlightedTurnId, setHighlightedTurnId] = useState<string | null>(null);
   const [expandedOlderRooms, setExpandedOlderRooms] = useState<Set<string>>(new Set());
+  const [expandedSummaryRooms, setExpandedSummaryRooms] = useState<Set<string>>(new Set());
   const [expandedStaleSummaryIds, setExpandedStaleSummaryIds] = useState<Set<string>>(new Set());
   const [openMemberCardKey, setOpenMemberCardKey] = useState<string | null>(null);
   const [titleEditDraft, setTitleEditDraft] = useState<{ roomId: string; value: string } | null>(null);
   const [proposalEditDraft, setProposalEditDraft] = useState<{ roomId: string; baseVersion: number; value: string } | null>(null);
   const roomComposingRef = useRef(false);
+  const roomScrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const roomStickToBottomRef = useRef(true);
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dshRelayLockRef = useRef<Set<string>>(new Set());
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -740,6 +743,7 @@ export function App() {
     setFocusedStudioTaskId(null);
     setRoomDiagnosticsOpen(false);
     setStudioOpen(false);
+    roomStickToBottomRef.current = true;
     if (activeRoomKeyForReset) {
       void loadRoomStudio(activeRoomKeyForReset, false);
     } else {
@@ -757,6 +761,49 @@ export function App() {
       void loadRoomStudio(activeRoomKeyForReset, true);
     }
   }, [authenticated, activeRoomKeyForReset, activeRoomStatusForStudio, loadRoomStudio]);
+
+  const activeRoomTurnsForScroll = activeRoomKeyForReset
+    ? roomTurns.filter((t) => t.roomId === activeRoomKeyForReset)
+    : [];
+  const activeRoomTurnCountForScroll = activeRoomTurnsForScroll.length;
+  const activeRoomLastTurnIdForScroll = activeRoomTurnsForScroll[activeRoomTurnsForScroll.length - 1]?.turnId ?? '';
+  const activeRoomSummarySeqForScroll = activeRoomKeyForReset
+    ? rooms.find((r) => r.roomId === activeRoomKeyForReset)?.pinnedSummary?.watermarkShortId ?? ''
+    : '';
+  const activeRoomStudioVersionForScroll = roomStudio
+    ? `${roomStudio.groups.length}:${roomStudio.tasks.length}:${roomStudio.drafts?.length ?? 0}:${roomStudio.tasks.map((t) => t.revision).join(',')}`
+    : '';
+
+  // 打开群聊默认定位在最底部；用户停留在底部附近时跟随新消息与底部泳道加载，主动上翻历史时绝不抢滚动条
+  useEffect(() => {
+    if (!authenticated || !activeRoomKeyForReset || highlightedTurnId) return;
+    if (!roomStickToBottomRef.current) return;
+    let raf2 = 0;
+    const raf1 = requestAnimationFrame(() => {
+      const el = roomScrollContainerRef.current;
+      if (el && roomStickToBottomRef.current) {
+        el.scrollTop = el.scrollHeight;
+      }
+      raf2 = requestAnimationFrame(() => {
+        const el2 = roomScrollContainerRef.current;
+        if (el2 && roomStickToBottomRef.current) {
+          el2.scrollTop = el2.scrollHeight;
+        }
+      });
+    });
+    return () => {
+      cancelAnimationFrame(raf1);
+      if (raf2) cancelAnimationFrame(raf2);
+    };
+  }, [
+    authenticated,
+    activeRoomKeyForReset,
+    activeRoomTurnCountForScroll,
+    activeRoomLastTurnIdForScroll,
+    activeRoomSummarySeqForScroll,
+    activeRoomStudioVersionForScroll,
+    highlightedTurnId,
+  ]);
 
   const updateRoomDraft = useCallback((roomId: string, updater: (prev: RoomDraftEntry) => RoomDraftEntry) => {
     setRoomDrafts((prev) => {
@@ -931,6 +978,15 @@ export function App() {
           }
           if (hasNewRoomTurn) {
             void refreshSessions(true);
+          }
+          const hasStudioUpdate = batch.events.some(
+            (e) =>
+              e.kind === 'system.notice' &&
+              Boolean(e.body?.studioTaskUpdated) &&
+              (!e.roomId || e.roomId === activeStudioRoomRef.current)
+          );
+          if (hasStudioUpdate && activeStudioRoomRef.current) {
+            void loadRoomStudio(activeStudioRoomRef.current, true);
           }
           const needsRefresh = batch.events.some(isTopicSyncEvent);
           if (needsRefresh) {
@@ -3845,498 +3901,18 @@ export function App() {
               );
             })()}
 
-            {/* 极简一屏工作室任务板（复用讨论组，支持待审分工草案一审开工 + 默认 ≤12 行） */}
-            {activeRoom && studioOpen && roomStudio && (roomStudio.groups.length > 0 || (roomStudio.drafts ?? []).length > 0) && (
-              <StudioBoard
-                roomId={activeRoom.roomId}
-                hostTerm={activeRoom.hostTerm ?? 1}
-                participants={activeRoom.participants}
-                studio={roomStudio}
-                draftOwnerChoices={studioDraftOwnerChoices}
-                draftCommandOptOuts={studioDraftCommandOptOuts}
-                onDraftCommandChoice={setStudioDraftCommandChoice}
-                loading={studioLoading}
-                focusedTaskId={focusedStudioTaskId}
-                onClearFocus={() => setFocusedStudioTaskId(null)}
-                onClose={() => setStudioOpen(false)}
-                onRefresh={async () => {
-                  await Promise.all([loadRoomStudio(activeRoom.roomId, true), refreshSnapshot()]);
-                }}
-                onToast={pushToast}
-              />
-            )}
-
-            {/* 讨论组消息流（置顶三行汇报 + 早期轮次折叠 + M号引用跳回高亮） */}
-            <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-5" style={{ background: 'var(--bg)' }}>
+            {/* 讨论组消息流（早期轮次折叠 + M号引用跳回高亮；总结与分工卡统一置于底部紧贴最新消息，打开默认滚到底部） */}
+            <div
+              ref={roomScrollContainerRef}
+              onScroll={(e) => {
+                const el = e.currentTarget;
+                const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
+                roomStickToBottomRef.current = gap <= 120;
+              }}
+              className="flex-1 overflow-y-auto px-4 sm:px-6 py-5"
+              style={{ background: 'var(--bg)' }}
+            >
               <div className="max-w-[820px] w-full mx-auto space-y-5">
-                {activeRoom && roomStudio && <WorkflowSwimlanes key={activeRoom.roomId} room={activeRoom} studio={roomStudio}
-                  onOpenTask={(taskId) => { setFocusedStudioTaskId(taskId); setStudioOpen(true); }}
-                  onOpenStudioBoard={() => { setStudioOpen(true); void loadRoomStudio(activeRoom.roomId, true); }}
-                  onOpenReport={jumpToTurn} />}
-                {activeRoom && roomStudio && !topicExtras?.topicWithdrawn && roomStudio.tasks.map((task) => {
-                  const owner = activeRoom.participants.find(({ runId }) => runId === task.ownerRunId);
-                  const approval = studioUnsentCommandApproval(task, owner);
-                  if (!approval) return null;
-                  const busyKey = `approve-task-commands:${task.taskId}`;
-                  return (
-                    <section
-                      key={task.taskId}
-                      data-testid={`task-command-scope-card-${task.taskId}`}
-                      className="rounded-2xl border p-3 space-y-2 text-[12px]"
-                      style={{ background: 'var(--panel)', borderColor: 'var(--appr)', color: 'var(--text)' }}
-                    >
-                      <h3 className="font-semibold">{task.title} · 尚未投递</h3>
-                      <p>Codex 无法执行当前任务的命令禁用或白名单。可以核对后仅为本任务调整授权。</p>
-                      <StudioCommandApprovalDetails
-                        approval={approval}
-                        testId={{
-                          review: `task-command-scope-review-${task.taskId}`,
-                          confirm: `task-command-scope-confirm-${task.taskId}`,
-                        }}
-                        buttonLabel="确认允许沙箱内命令并创建新批次"
-                        busy={relayActionBusy === busyKey}
-                        disabled={Boolean(relayActionBusy || topicWorkflow?.paused)}
-                        onConfirm={() => {
-                          setRelayActionBusy(busyKey);
-                          void approveStudioTaskCommands(activeRoom.roomId, task.taskId, approval.confirmation)
-                            .then(async (res) => {
-                              pushToast('ok', res.waitingDependency
-                                ? '已批准当前任务命令权限，新批次等待上游验收'
-                                : '已批准当前任务命令权限，新批次已入队');
-                              await Promise.all([refreshSnapshot(), loadRoomStudio(activeRoom.roomId, true)]);
-                            })
-                            .catch((e) => pushToast('err', e instanceof Error ? e.message : '确认当前任务命令权限失败'))
-                            .finally(() => setRelayActionBusy(null));
-                        }}
-                      />
-                    </section>
-                  );
-                })}
-                {/* 置顶主持三行汇报（全员同意 / 轮满，仍有分歧 / 用户手动结束 / 主持总结待补） */}
-                {activeRoom?.pinnedSummary && (
-                  <div
-                    data-testid="room-pinned-summary"
-                    className="rounded-2xl border p-4 space-y-2"
-                    style={{
-                      background:
-                        activeRoom.pinnedSummary.status === 'host_timeout_fallback'
-                          ? 'rgba(240,160,32,0.08)'
-                          : 'rgba(63,185,80,0.07)',
-                      borderColor:
-                        activeRoom.pinnedSummary.status === 'host_timeout_fallback'
-                          ? 'rgba(240,160,32,0.45)'
-                          : 'rgba(63,185,80,0.4)',
-                    }}
-                  >
-                    <div className="flex items-center justify-between gap-2 flex-wrap">
-                      <div
-                        className="flex items-center gap-2 text-[13px] font-semibold"
-                        style={{
-                          color:
-                            activeRoom.pinnedSummary.status === 'host_timeout_fallback' ? 'var(--appr)' : 'var(--run)',
-                        }}
-                      >
-                        <CheckCircle2 className="w-4 h-4 shrink-0" />
-                        <span>{roomSummaryFallback ? activeRoom.pinnedSummary.stopReasonLabel : '话题摘要'}</span>
-                      </div>
-                      {roomDiagnosticsOpen && <span className="text-[11px]" style={{ color: 'var(--muted)' }}>依据截至 {activeRoom.pinnedSummary.watermarkShortId} · V{activeRoom.pinnedSummary.proposalVersion}</span>}
-                    </div>
-                    <div className="space-y-1 text-[13px] leading-6 break-words" style={{ color: 'var(--text)' }}>
-                      <div>
-                        <span className="font-semibold mr-1.5" style={{ color: roomSummaryFallback ? 'var(--appr)' : 'var(--run)' }}>{roomSummaryFallback ? '已录要点' : '已决定'} ·</span>
-                        <span>{activeRoom.pinnedSummary.decided}</span>
-                      </div>
-                      <div>
-                        <span className="font-semibold mr-1.5" style={{ color: 'var(--appr)' }}>分歧：</span>
-                        <span>{activeRoom.pinnedSummary.dissent}</span>
-                      </div>
-                      <div>
-                        <span className="font-semibold mr-1.5" style={{ color: 'var(--accent)' }}>下一步：</span>
-                        <span>{activeRoom.pinnedSummary.nextStep}</span>
-                      </div>
-                    </div>
-                    {(() => {
-                      if (!roomDiagnosticsOpen) return null;
-                      const pinnedExecMembers = activeRoom.participants.filter((p) => p.tool && p.tool !== 'dsh');
-                      if (pinnedExecMembers.length === 0) return null;
-                      return (
-                        <div className="pt-2 border-t flex items-center gap-1.5 flex-wrap" style={{ borderColor: 'var(--border)' }}>
-                          <span className="text-[11px]" style={{ color: 'var(--muted)' }}>一键转交执行：</span>
-                          {pinnedExecMembers.map((p) => {
-                            const pIdxAll = activeRoom.participants.findIndex((x) => x.runId === p.runId);
-                            const seatNum = p.seatNumber ?? (pIdxAll >= 0 ? pIdxAll + 1 : 1);
-                            const busyTarget = inFlightDispatchRunIds.has(p.runId);
-                            const fullName = p.sessionTitle || p.roleLabel;
-                            const shortTitle = formatDispatchShortTitle(p);
-                            return (
-                              <button
-                                key={p.runId}
-                                type="button"
-                                disabled={busyTarget}
-                                onClick={() => openDispatchComposer(p, activeRoom.pinnedSummary?.nextStep)}
-                                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11.5px] font-medium cursor-pointer hover:opacity-90 disabled:opacity-45"
-                                style={{
-                                  background: 'var(--panel)',
-                                  borderColor: 'var(--accent)',
-                                  color: 'var(--text)',
-                                }}
-                                title={
-                                  busyTarget
-                                    ? '该成员已有在途派单，防重复派发'
-                                    : `一键转交给 ${seatCircle(seatNum)} [${p.tool ? TOOL_BADGE_META[p.tool].label : 'AI'}]「${fullName}」执行`
-                                }
-                              >
-                                <span style={{ color: 'var(--accent)' }}>{busyTarget ? '执行中' : '交给'}</span>
-                                <span>{seatCircle(seatNum)}</span>
-                                <ToolBadge tool={p.tool} size="xs" />
-                                <span className="max-w-[140px] truncate">{shortTitle}</span>
-                                {p.online === false && (
-                                  <span className="text-[10px]" style={{ color: 'var(--fail)' }}>
-                                    (离线)
-                                  </span>
-                                )}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      );
-                    })()}
-                  </div>
-                )}
-
-                {/* 共识自动展开分工草案与单点一键下发卡（讨论达成共识后自动浮现，点一次即同事务批准+切执行态+入队） */}
-                {activeRoom && roomStudio && roomStudio.groups.length === 0 && (() => {
-                  const drafts = (roomStudio.drafts ?? []).filter((draft) => draft.status === 'pending_review');
-                  const pendingDraft = drafts.find((draft) => isCurrentStudioDraft(draft, activeRoom)) ?? drafts[0];
-                  if (!pendingDraft) return null;
-                  const blockReason = studioDraftBlockReason(pendingDraft, activeRoom);
-                  const eligibleOwners = studioDraftOwnerOptions(activeRoom.participants);
-                  const taskOverrides = buildStudioDraftOwnerOverrides(pendingDraft, studioDraftOwnerChoices[pendingDraft.draftId], eligibleOwners);
-                  const allowLocalCommands = !studioDraftCommandOptOuts.has(pendingDraft.draftId);
-                  const dispatchDisabled = oneClickDispatching || Boolean(blockReason || topicExtras?.topicWithdrawn || topicWorkflow?.paused);
-                  const draftScopeRows = studioDraftScopeRows(pendingDraft.tasks, eligibleOwners, taskOverrides, allowLocalCommands);
-                  const allScopesBlocked = draftScopeRows.length > 0 && draftScopeRows.every(({ blockReason }) => Boolean(blockReason));
-                  return (
-                    <div
-                      data-testid="room-consensus-draft-card"
-                      className="rounded-2xl border p-3.5 space-y-2.5 text-[12px]"
-                      style={{ background: 'rgba(45,164,78,0.06)', borderColor: blockReason ? 'var(--appr)' : 'rgba(45,164,78,0.45)' }}
-                    >
-                      <div className="flex items-center justify-between gap-2 flex-wrap">
-                        <div className="flex items-center gap-2 min-w-0 flex-wrap">
-                          <FolderGit2 className="w-4 h-4 shrink-0" style={{ color: blockReason ? 'var(--appr)' : '#2da44e' }} />
-                          <span className="font-semibold truncate" style={{ color: 'var(--text)' }}>
-                            {blockReason ? '分工待补' : '分工待确认'} · {pendingDraft.title}
-                          </span>
-                          <span className="text-[11px] px-1.5 py-0.5 rounded-full" style={{ background: 'var(--panel)', color: 'var(--muted)' }}>
-                            {pendingDraft.tasks.length} 项任务 · 独立互审（禁自审）
-                          </span>
-                        </div>
-                      </div>
-                      {blockReason ? <p className="leading-relaxed" style={{ color: 'var(--appr)' }}>{blockReason}</p> : null}
-                      <div className="flex items-center justify-between gap-2 flex-wrap">
-                        <label className="flex items-start gap-2 leading-relaxed has-[:disabled]:opacity-60" style={{ color: 'var(--text)' }}>
-                          <input
-                            type="checkbox"
-                            data-testid="room-draft-allow-local-commands"
-                            className="mt-0.5 shrink-0 accent-[#2da44e]"
-                            checked={allowLocalCommands}
-                            disabled={dispatchDisabled}
-                            onChange={(event) => setStudioDraftCommandChoice(pendingDraft.draftId, event.currentTarget.checked)}
-                          />
-                          <span>{draftCommandConsentLabel}</span>
-                        </label>
-                        <button
-                          type="button"
-                          data-testid="room-one-click-dispatch-btn"
-                          disabled={dispatchDisabled || allScopesBlocked}
-                          onClick={() => {
-                            setOneClickDispatching(true);
-                            void dispatchStudioPlan(activeRoom.roomId, {
-                              draftId: pendingDraft.draftId,
-                              expectedHostTerm: pendingDraft.hostTerm,
-                              allowLocalCommands,
-                              taskOverrides,
-                            })
-                              .then(async (res) => {
-                                setStudioDraftCommandOptOuts((prev) => {
-                                  if (!prev.has(pendingDraft.draftId)) return prev;
-                                  const next = new Set(prev);
-                                  next.delete(pendingDraft.draftId);
-                                  return next;
-                                });
-                                setStudioDraftOwnerChoices((prev) => {
-                                  const next = { ...prev };
-                                  delete next[pendingDraft.draftId];
-                                  return next;
-                                });
-                                pushToast(
-                                  res.blocked.length > 0 ? 'warn' : 'ok',
-                                  `已一键批准并切入执行态：${res.dispatched.length} 项已入队调度，${res.queuedByDep.length} 项等依赖，${res.blocked.length} 项标红`
-                                );
-                                await Promise.all([loadRoomStudio(activeRoom.roomId, true), refreshSnapshot()]);
-                              })
-                              .catch((e) => pushToast('err', e instanceof Error ? e.message : '一键下发失败'))
-                              .finally(() => setOneClickDispatching(false));
-                          }}
-                          className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-[12px] font-semibold cursor-pointer hover:opacity-90 disabled:opacity-45 shrink-0"
-                          style={{ background: '#2da44e', color: '#fff' }}
-                        >
-                          <Play className="w-3.5 h-3.5" />
-                          {oneClickDispatching ? '正在开工…' : '确认分工并开工'}
-                        </button>
-                      </div>
-                      <div className="space-y-1.5">
-                        {draftScopeRows.map(({ task, override, ownerRunId, owner, blockReason: scopeBlockReason }) => {
-                          const provenance = task.provenance;
-                          return (
-                            <div
-                              key={task.draftTaskKey}
-                              className="px-2.5 py-2 rounded-xl border space-y-1.5 text-[11.5px]"
-                              style={{ background: 'var(--panel)', borderColor: 'var(--border)' }}
-                            >
-                              <div className="flex items-center justify-between gap-2 flex-wrap">
-                                <div className="flex items-center gap-1.5 min-w-0">
-                                  <ToolBadge tool={owner?.tool ?? task.ownerTool} size="xs" />
-                                  <span className="font-medium break-words" style={{ color: 'var(--text)' }}>{task.title}</span>
-                                </div>
-                                <div className="flex items-center gap-2 flex-wrap" style={{ color: 'var(--muted)' }}>
-                                  <label className="inline-flex items-center gap-1.5">
-                                    负责人
-                                    <select
-                                      aria-label={`${task.title}负责人`}
-                                      className="rounded-md border px-1.5 py-0.5 max-w-[180px] disabled:opacity-60"
-                                      style={{ background: 'var(--panel-2)', borderColor: 'var(--border)', color: 'var(--text)' }}
-                                      value={ownerRunId}
-                                      disabled={dispatchDisabled || eligibleOwners.length === 0}
-                                      onChange={(event) => {
-                                        const selected = event.currentTarget.value;
-                                        setStudioDraftOwnerChoices((prev) => {
-                                          const choices = { ...prev[pendingDraft.draftId] };
-                                          if (selected === task.ownerRunId) delete choices[task.draftTaskKey];
-                                          else choices[task.draftTaskKey] = selected;
-                                          return { ...prev, [pendingDraft.draftId]: choices };
-                                        });
-                                      }}
-                                    >
-                                      {!owner ? <option value={ownerRunId} disabled>{task.ownerLabel}</option> : null}
-                                      {eligibleOwners.map((member) => (
-                                        <option key={member.runId} value={member.runId}>
-                                          {formatMemberBadge(member, activeRoom.hostRunId, activeRoom.participants.indexOf(member))}
-                                          {member.online === false ? '（离线）' : ''}
-                                        </option>
-                                      ))}
-                                    </select>
-                                  </label>
-                                  {override ? <span>人工改派</span> : null}
-                                  <span>{override || !task.reviewerLabel ? '独立评审由下发时确定' : `拟评审 ${task.reviewerLabel}`}</span>
-                                </div>
-                              </div>
-                              <p className="whitespace-pre-wrap break-words" style={{ color: 'var(--muted)' }}>交付物 · {task.deliverable}</p>
-                              <p className="whitespace-pre-wrap break-words" style={{ color: 'var(--muted)' }}>验收条件 · {task.acceptanceCriteria || '未填写'}</p>
-                              {scopeBlockReason && (
-                                <p data-testid={`room-draft-scope-block-${task.draftTaskKey}`} style={{ color: 'var(--appr)' }}>
-                                  {scopeBlockReason}
-                                </p>
-                              )}
-                              {provenance ? (
-                                <details style={{ color: 'var(--muted)' }}>
-                                  <summary className="cursor-pointer">采纳依据 · {provenance.proposerLabel} 提议</summary>
-                                  <div className="pl-3 pt-1 space-y-1">
-                                    <p className="whitespace-pre-wrap break-words">提议 {provenance.source.shortId ?? provenance.source.turnId} · {provenance.source.quote}</p>
-                                    <p className="whitespace-pre-wrap break-words">采纳 {provenance.adoption.shortId ?? provenance.adoption.turnId} · {provenance.adoption.quote}</p>
-                                  </div>
-                                </details>
-                              ) : pendingDraft.planOrigin === 'human' ? (
-                                <span style={{ color: 'var(--muted)' }}>人工指定</span>
-                              ) : null}
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  );
-                })()}
-
-                {/* 原群置顶计划逐项进度与阻塞原因条（免开抽屉、免逐人追问，直读 task.planDispatches + activePlanDispatchKey） */}
-                {roomDiagnosticsOpen && activeRoom && roomStudio && roomStudio.tasks.length > 0 && (() => {
-                  const activeGrp = roomStudio.groups[0];
-                  const planTasks = roomStudio.tasks.filter((t) => !activeGrp || t.groupId === activeGrp.groupId);
-                  if (planTasks.length === 0) return null;
-                  const doneCount = planTasks.filter((t) => t.displayStatus === 'done').length;
-                  return (
-                    <div
-                      data-testid="room-pinned-plan-strip"
-                      className="rounded-2xl border p-3 space-y-2 text-[12px]"
-                      style={{ background: 'var(--panel)', borderColor: activeRoom.status === 'executing' ? 'rgba(88,166,255,0.45)' : 'var(--border)' }}
-                    >
-                      <div className="flex items-center justify-between gap-2 flex-wrap">
-                        <div className="flex items-center gap-2 min-w-0 flex-wrap">
-                          <FolderGit2 className="w-3.5 h-3.5 shrink-0" style={{ color: '#8b5cf6' }} />
-                          <span className="font-semibold truncate" style={{ color: 'var(--text)' }}>
-                            分工与进展{activeGrp?.title ? ` · ${activeGrp.title}` : ''}
-                          </span>
-                          {activeRoom.status === 'executing' && (
-                            <span
-                              data-testid="room-executing-badge"
-                              className="px-1.5 py-0.5 rounded-full text-[10.5px] font-semibold"
-                              style={{ background: 'rgba(88,166,255,0.16)', color: 'var(--accent)' }}
-                            >
-                              执行协作
-                            </span>
-                          )}
-                          {activeGrp && (
-                            <span
-                              data-testid="room-pinned-integrated-badge"
-                              className="px-1.5 py-0.5 rounded-full text-[10.5px] font-semibold"
-                              style={{
-                                background: activeGrp.status === 'integrated' ? 'rgba(45,164,78,0.16)' : 'rgba(139,92,246,0.14)',
-                                color: activeGrp.status === 'integrated' ? '#2da44e' : '#8b5cf6',
-                              }}
-                            >
-                              {verifiedWorkflow?.delivered ? '交付已确认' : '交付核验中'}
-                            </span>
-                          )}
-                          <span className="text-[11px]" style={{ color: 'var(--muted)' }}>
-                            已完成 {doneCount}/{planTasks.length}
-                          </span>
-                        </div>
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          {roomDiagnosticsOpen && activeGrp && activeGrp.status === 'active' && (
-                            <button
-                              type="button"
-                              data-testid="room-pinned-dispatch-btn"
-                              disabled={oneClickDispatching}
-                              onClick={() => {
-                                setOneClickDispatching(true);
-                                void dispatchStudioPlan(activeRoom.roomId, { groupId: activeGrp.groupId })
-                                  .then(async (res) => {
-                                    pushToast(
-                                      res.blocked.length > 0 ? 'warn' : 'ok',
-                                      `一键下发完成：${res.dispatched.length} 项已入队，${res.queuedByDep.length} 项等依赖，${res.blocked.length} 项标红`
-                                    );
-                                    await Promise.all([loadRoomStudio(activeRoom.roomId, true), refreshSnapshot()]);
-                                  })
-                                  .catch((e) => pushToast('err', e instanceof Error ? e.message : '一键下发失败'))
-                                  .finally(() => setOneClickDispatching(false));
-                              }}
-                              className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg text-[11px] font-semibold cursor-pointer hover:opacity-90 disabled:opacity-45"
-                              style={{ background: '#2da44e', color: '#fff' }}
-                            >
-                              <Play className="w-3 h-3" />
-                              {oneClickDispatching ? '下发中…' : '一键下发'}
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setStudioOpen((v) => !v);
-                              void loadRoomStudio(activeRoom.roomId, true);
-                            }}
-                            className="px-2 py-0.5 rounded-lg border text-[11px] cursor-pointer hover:opacity-85 shrink-0"
-                            style={{ background: 'var(--panel-2)', borderColor: 'var(--border)', color: 'var(--accent)' }}
-                          >
-                            {studioOpen ? '收起交付详情' : '交付详情'}
-                          </button>
-                        </div>
-                      </div>
-                      <div className="space-y-1">
-                        {planTasks.map((t) => {
-                          const planInfo = describeTaskPlanDispatch(t);
-                          const badgeLabel =
-                            planInfo?.label ??
-                            (t.displayStatus === 'done'
-                              ? '已完成'
-                              : t.blocked
-                                ? '已阻塞'
-                                : t.displayStatus === 'review'
-                                  ? '待审'
-                                  : t.displayStatus === 'in_progress'
-                                    ? '进行中'
-                                    : '待派发');
-                          const badgeColor =
-                            planInfo?.color ??
-                            (t.displayStatus === 'done'
-                              ? '#2da44e'
-                              : t.blocked
-                                ? 'var(--fail)'
-                                : t.displayStatus === 'in_progress'
-                                  ? 'var(--accent)'
-                                  : 'var(--muted)');
-                          const badgeBg =
-                            planInfo?.bg ??
-                            (t.displayStatus === 'done'
-                              ? 'rgba(45,164,78,0.15)'
-                              : t.blocked
-                                ? 'rgba(248,81,73,0.15)'
-                                : 'var(--panel-2)');
-                          const detailReason =
-                            planInfo?.reason ||
-                            (t.blocked ? t.blockedReason : undefined) ||
-                            t.needsReviewNotice ||
-                            t.pendingMissingSummary ||
-                            '';
-                          return (
-                            <button
-                              key={t.taskId}
-                              type="button"
-                              data-testid={`room-plan-task-${t.taskId}`}
-                              onClick={() => {
-                                setStudioOpen(true);
-                                setFocusedStudioTaskId(t.taskId);
-                              }}
-                              className="w-full px-2.5 py-1.5 rounded-xl border flex items-center justify-between gap-2 text-left cursor-pointer hover:opacity-90"
-                              style={{
-                                background: 'var(--bg)',
-                                borderColor:
-                                  t.blocked || planInfo?.dispatch.status === 'blocked'
-                                    ? 'rgba(248,81,73,0.45)'
-                                    : planInfo?.dispatch.status === 'waiting_dependency'
-                                      ? 'rgba(240,160,32,0.4)'
-                                      : 'var(--border)',
-                              }}
-                            >
-                              <div className="flex items-center gap-1.5 min-w-0 flex-1 flex-wrap">
-                                <span
-                                  className="px-1.5 py-0.5 rounded text-[10.5px] font-semibold shrink-0"
-                                  style={{ background: badgeBg, color: badgeColor }}
-                                >
-                                  {badgeLabel}
-                                </span>
-                                <ToolBadge tool={t.ownerTool} size="xs" />
-                                <span className="font-medium truncate" style={{ color: 'var(--text)' }}>
-                                  {t.title}
-                                </span>
-                                <span className="text-[10.5px] shrink-0" style={{ color: 'var(--muted)' }}>
-                                  ({t.ownerLabel})
-                                </span>
-                              </div>
-                              {detailReason && (
-                                <span
-                                  className="text-[11px] truncate max-w-[48%] shrink-0"
-                                  style={{
-                                    color:
-                                      t.blocked || planInfo?.dispatch.status === 'blocked'
-                                        ? 'var(--fail)'
-                                        : planInfo?.dispatch.status === 'waiting_dependency' || t.needsReviewNotice
-                                          ? 'var(--appr)'
-                                          : planInfo?.reused
-                                            ? '#2da44e'
-                                            : 'var(--muted)',
-                                  }}
-                                  title={detailReason}
-                                >
-                                  {detailReason}
-                                </span>
-                              )}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  );
-                })()}
-
                 {activeRoomTurns.length === 0 && (
                   <div className="py-16 text-center text-xs" style={{ color: 'var(--muted)' }}>
                     {activeRoom?.status === 'active'
@@ -6127,6 +5703,533 @@ export function App() {
                   );
                 })()}
 
+                {/* 底部呈现：可折叠话题摘要、分工待确认（一键开工）、泳道进展与待授权卡，紧贴最新消息方便操作 */}
+                {activeRoom?.pinnedSummary && (() => {
+                  const summaryExpanded = expandedSummaryRooms.has(activeRoom.roomId);
+                  const toggleSummary = () => {
+                    setExpandedSummaryRooms((prev) => {
+                      const next = new Set(prev);
+                      if (next.has(activeRoom.roomId)) next.delete(activeRoom.roomId);
+                      else next.add(activeRoom.roomId);
+                      return next;
+                    });
+                  };
+                  return (
+                  <div
+                    data-testid="room-pinned-summary"
+                    className="rounded-2xl border px-3.5 py-2.5 space-y-2"
+                    style={{
+                      background:
+                        activeRoom.pinnedSummary.status === 'host_timeout_fallback'
+                          ? 'rgba(240,160,32,0.08)'
+                          : 'rgba(63,185,80,0.07)',
+                      borderColor:
+                        activeRoom.pinnedSummary.status === 'host_timeout_fallback'
+                          ? 'rgba(240,160,32,0.45)'
+                          : 'rgba(63,185,80,0.4)',
+                    }}
+                  >
+                    <button
+                      type="button"
+                      data-testid="room-pinned-summary-toggle"
+                      aria-expanded={summaryExpanded}
+                      onClick={toggleSummary}
+                      className="w-full flex items-center justify-between gap-2 text-left cursor-pointer hover:opacity-90"
+                    >
+                      <div className="flex items-center gap-2 min-w-0 flex-1">
+                        <CheckCircle2
+                          className="w-4 h-4 shrink-0"
+                          style={{
+                            color:
+                              activeRoom.pinnedSummary.status === 'host_timeout_fallback' ? 'var(--appr)' : 'var(--run)',
+                          }}
+                        />
+                        <span
+                          className="text-[13px] font-semibold shrink-0"
+                          style={{
+                            color:
+                              activeRoom.pinnedSummary.status === 'host_timeout_fallback' ? 'var(--appr)' : 'var(--run)',
+                          }}
+                        >
+                          {roomSummaryFallback ? activeRoom.pinnedSummary.stopReasonLabel : '话题摘要'}
+                        </span>
+                        {!summaryExpanded && (
+                          <span className="text-[12px] truncate" style={{ color: 'var(--muted)' }}>
+                            {activeRoom.pinnedSummary.decided}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {roomDiagnosticsOpen && (
+                          <span className="text-[11px]" style={{ color: 'var(--muted)' }}>
+                            依据截至 {activeRoom.pinnedSummary.watermarkShortId} · V{activeRoom.pinnedSummary.proposalVersion}
+                          </span>
+                        )}
+                        <span
+                          className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-lg border text-[11px] font-medium"
+                          style={{ background: 'var(--panel)', borderColor: 'var(--border)', color: 'var(--text)' }}
+                        >
+                          {summaryExpanded ? (
+                            <>
+                              <ChevronDown className="w-3 h-3" />
+                              收起
+                            </>
+                          ) : (
+                            <>
+                              <ChevronRight className="w-3 h-3" />
+                              展开摘要
+                            </>
+                          )}
+                        </span>
+                      </div>
+                    </button>
+                    {summaryExpanded && (
+                    <>
+                    <div className="space-y-1 text-[13px] leading-6 break-words pt-1 border-t" style={{ color: 'var(--text)', borderColor: 'var(--border)' }}>
+                      <div>
+                        <span className="font-semibold mr-1.5" style={{ color: roomSummaryFallback ? 'var(--appr)' : 'var(--run)' }}>{roomSummaryFallback ? '已录要点' : '已决定'} ·</span>
+                        <span>{activeRoom.pinnedSummary.decided}</span>
+                      </div>
+                      <div>
+                        <span className="font-semibold mr-1.5" style={{ color: 'var(--appr)' }}>分歧：</span>
+                        <span>{activeRoom.pinnedSummary.dissent}</span>
+                      </div>
+                      <div>
+                        <span className="font-semibold mr-1.5" style={{ color: 'var(--accent)' }}>下一步：</span>
+                        <span>{activeRoom.pinnedSummary.nextStep}</span>
+                      </div>
+                    </div>
+                    {(() => {
+                      if (!roomDiagnosticsOpen) return null;
+                      const pinnedExecMembers = activeRoom.participants.filter((p) => p.tool && p.tool !== 'dsh');
+                      if (pinnedExecMembers.length === 0) return null;
+                      return (
+                        <div className="pt-2 border-t flex items-center gap-1.5 flex-wrap" style={{ borderColor: 'var(--border)' }}>
+                          <span className="text-[11px]" style={{ color: 'var(--muted)' }}>一键转交执行：</span>
+                          {pinnedExecMembers.map((p) => {
+                            const pIdxAll = activeRoom.participants.findIndex((x) => x.runId === p.runId);
+                            const seatNum = p.seatNumber ?? (pIdxAll >= 0 ? pIdxAll + 1 : 1);
+                            const busyTarget = inFlightDispatchRunIds.has(p.runId);
+                            const fullName = p.sessionTitle || p.roleLabel;
+                            const shortTitle = formatDispatchShortTitle(p);
+                            return (
+                              <button
+                                key={p.runId}
+                                type="button"
+                                disabled={busyTarget}
+                                onClick={() => openDispatchComposer(p, activeRoom.pinnedSummary?.nextStep)}
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11.5px] font-medium cursor-pointer hover:opacity-90 disabled:opacity-45"
+                                style={{
+                                  background: 'var(--panel)',
+                                  borderColor: 'var(--accent)',
+                                  color: 'var(--text)',
+                                }}
+                                title={
+                                  busyTarget
+                                    ? '该成员已有在途派单，防重复派发'
+                                    : `一键转交给 ${seatCircle(seatNum)} [${p.tool ? TOOL_BADGE_META[p.tool].label : 'AI'}]「${fullName}」执行`
+                                }
+                              >
+                                <span style={{ color: 'var(--accent)' }}>{busyTarget ? '执行中' : '交给'}</span>
+                                <span>{seatCircle(seatNum)}</span>
+                                <ToolBadge tool={p.tool} size="xs" />
+                                <span className="max-w-[140px] truncate">{shortTitle}</span>
+                                {p.online === false && (
+                                  <span className="text-[10px]" style={{ color: 'var(--fail)' }}>
+                                    (离线)
+                                  </span>
+                                )}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      );
+                    })()}
+                    </>
+                    )}
+                  </div>
+                  );
+                })()}
+
+                {/* 共识自动展开分工草案与单点一键下发卡（讨论达成共识后自动浮现于底部，点一次即同事务批准+切执行态+入队） */}
+                {activeRoom && roomStudio && roomStudio.groups.length === 0 && (() => {
+                  const drafts = (roomStudio.drafts ?? []).filter((draft) => draft.status === 'pending_review');
+                  const pendingDraft = drafts.find((draft) => isCurrentStudioDraft(draft, activeRoom)) ?? drafts[0];
+                  if (!pendingDraft) return null;
+                  const blockReason = studioDraftBlockReason(pendingDraft, activeRoom);
+                  const eligibleOwners = studioDraftOwnerOptions(activeRoom.participants);
+                  const taskOverrides = buildStudioDraftOwnerOverrides(pendingDraft, studioDraftOwnerChoices[pendingDraft.draftId], eligibleOwners);
+                  const allowLocalCommands = !studioDraftCommandOptOuts.has(pendingDraft.draftId);
+                  const dispatchDisabled = oneClickDispatching || Boolean(blockReason || topicExtras?.topicWithdrawn || topicWorkflow?.paused);
+                  const draftScopeRows = studioDraftScopeRows(pendingDraft.tasks, eligibleOwners, taskOverrides, allowLocalCommands);
+                  const allScopesBlocked = draftScopeRows.length > 0 && draftScopeRows.every(({ blockReason }) => Boolean(blockReason));
+                  return (
+                    <div
+                      data-testid="room-consensus-draft-card"
+                      className="rounded-2xl border p-3.5 space-y-2.5 text-[12px]"
+                      style={{ background: 'rgba(45,164,78,0.06)', borderColor: blockReason ? 'var(--appr)' : 'rgba(45,164,78,0.45)' }}
+                    >
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                          <FolderGit2 className="w-4 h-4 shrink-0" style={{ color: blockReason ? 'var(--appr)' : '#2da44e' }} />
+                          <span className="font-semibold truncate" style={{ color: 'var(--text)' }}>
+                            {blockReason ? '分工待补' : '分工待确认'} · {pendingDraft.title}
+                          </span>
+                          <span className="text-[11px] px-1.5 py-0.5 rounded-full" style={{ background: 'var(--panel)', color: 'var(--muted)' }}>
+                            {pendingDraft.tasks.length} 项任务 · 独立互审（禁自审）
+                          </span>
+                        </div>
+                      </div>
+                      {blockReason ? <p className="leading-relaxed" style={{ color: 'var(--appr)' }}>{blockReason}</p> : null}
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <label className="flex items-start gap-2 leading-relaxed has-[:disabled]:opacity-60" style={{ color: 'var(--text)' }}>
+                          <input
+                            type="checkbox"
+                            data-testid="room-draft-allow-local-commands"
+                            className="mt-0.5 shrink-0 accent-[#2da44e]"
+                            checked={allowLocalCommands}
+                            disabled={dispatchDisabled}
+                            onChange={(event) => setStudioDraftCommandChoice(pendingDraft.draftId, event.currentTarget.checked)}
+                          />
+                          <span>{draftCommandConsentLabel}</span>
+                        </label>
+                        <button
+                          type="button"
+                          data-testid="room-one-click-dispatch-btn"
+                          disabled={dispatchDisabled || allScopesBlocked}
+                          onClick={() => {
+                            setOneClickDispatching(true);
+                            void dispatchStudioPlan(activeRoom.roomId, {
+                              draftId: pendingDraft.draftId,
+                              expectedHostTerm: pendingDraft.hostTerm,
+                              allowLocalCommands,
+                              taskOverrides,
+                            })
+                              .then(async (res) => {
+                                setStudioDraftCommandOptOuts((prev) => {
+                                  if (!prev.has(pendingDraft.draftId)) return prev;
+                                  const next = new Set(prev);
+                                  next.delete(pendingDraft.draftId);
+                                  return next;
+                                });
+                                setStudioDraftOwnerChoices((prev) => {
+                                  const next = { ...prev };
+                                  delete next[pendingDraft.draftId];
+                                  return next;
+                                });
+                                pushToast(
+                                  res.blocked.length > 0 ? 'warn' : 'ok',
+                                  `已一键批准并切入执行态：${res.dispatched.length} 项已入队调度，${res.queuedByDep.length} 项等依赖，${res.blocked.length} 项标红`
+                                );
+                                await Promise.all([loadRoomStudio(activeRoom.roomId, true), refreshSnapshot()]);
+                              })
+                              .catch((e) => pushToast('err', e instanceof Error ? e.message : '一键下发失败'))
+                              .finally(() => setOneClickDispatching(false));
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-[12px] font-semibold cursor-pointer hover:opacity-90 disabled:opacity-45 shrink-0"
+                          style={{ background: '#2da44e', color: '#fff' }}
+                        >
+                          <Play className="w-3.5 h-3.5" />
+                          {oneClickDispatching ? '正在开工…' : '确认分工并开工'}
+                        </button>
+                      </div>
+                      <div className="space-y-1.5">
+                        {draftScopeRows.map(({ task, override, ownerRunId, owner, blockReason: scopeBlockReason }) => {
+                          const provenance = task.provenance;
+                          return (
+                            <div
+                              key={task.draftTaskKey}
+                              className="px-2.5 py-2 rounded-xl border space-y-1.5 text-[11.5px]"
+                              style={{ background: 'var(--panel)', borderColor: 'var(--border)' }}
+                            >
+                              <div className="flex items-center justify-between gap-2 flex-wrap">
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <ToolBadge tool={owner?.tool ?? task.ownerTool} size="xs" />
+                                  <span className="font-medium break-words" style={{ color: 'var(--text)' }}>{task.title}</span>
+                                </div>
+                                <div className="flex items-center gap-2 flex-wrap" style={{ color: 'var(--muted)' }}>
+                                  <label className="inline-flex items-center gap-1.5">
+                                    负责人
+                                    <select
+                                      aria-label={`${task.title}负责人`}
+                                      className="rounded-md border px-1.5 py-0.5 max-w-[180px] disabled:opacity-60"
+                                      style={{ background: 'var(--panel-2)', borderColor: 'var(--border)', color: 'var(--text)' }}
+                                      value={ownerRunId}
+                                      disabled={dispatchDisabled || eligibleOwners.length === 0}
+                                      onChange={(event) => {
+                                        const selected = event.currentTarget.value;
+                                        setStudioDraftOwnerChoices((prev) => {
+                                          const choices = { ...prev[pendingDraft.draftId] };
+                                          if (selected === task.ownerRunId) delete choices[task.draftTaskKey];
+                                          else choices[task.draftTaskKey] = selected;
+                                          return { ...prev, [pendingDraft.draftId]: choices };
+                                        });
+                                      }}
+                                    >
+                                      {!owner ? <option value={ownerRunId} disabled>{task.ownerLabel}</option> : null}
+                                      {eligibleOwners.map((member) => (
+                                        <option key={member.runId} value={member.runId}>
+                                          {formatMemberBadge(member, activeRoom.hostRunId, activeRoom.participants.indexOf(member))}
+                                          {member.online === false ? '（离线）' : ''}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </label>
+                                  {override ? <span>人工改派</span> : null}
+                                  <span>{override || !task.reviewerLabel ? '独立评审由下发时确定' : `拟评审 ${task.reviewerLabel}`}</span>
+                                </div>
+                              </div>
+                              <p className="whitespace-pre-wrap break-words" style={{ color: 'var(--muted)' }}>交付物 · {task.deliverable}</p>
+                              <p className="whitespace-pre-wrap break-words" style={{ color: 'var(--muted)' }}>验收条件 · {task.acceptanceCriteria || '未填写'}</p>
+                              {scopeBlockReason && (
+                                <p data-testid={`room-draft-scope-block-${task.draftTaskKey}`} style={{ color: 'var(--appr)' }}>
+                                  {scopeBlockReason}
+                                </p>
+                              )}
+                              {provenance ? (
+                                <details style={{ color: 'var(--muted)' }}>
+                                  <summary className="cursor-pointer">采纳依据 · {provenance.proposerLabel} 提议</summary>
+                                  <div className="pl-3 pt-1 space-y-1">
+                                    <p className="whitespace-pre-wrap break-words">提议 {provenance.source.shortId ?? provenance.source.turnId} · {provenance.source.quote}</p>
+                                    <p className="whitespace-pre-wrap break-words">采纳 {provenance.adoption.shortId ?? provenance.adoption.turnId} · {provenance.adoption.quote}</p>
+                                  </div>
+                                </details>
+                              ) : pendingDraft.planOrigin === 'human' ? (
+                                <span style={{ color: 'var(--muted)' }}>人工指定</span>
+                              ) : null}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {activeRoom && roomStudio && <WorkflowSwimlanes key={activeRoom.roomId} room={activeRoom} studio={roomStudio}
+                  onOpenTask={(taskId) => { setFocusedStudioTaskId(taskId); setStudioOpen(true); }}
+                  onOpenStudioBoard={() => { setStudioOpen(true); void loadRoomStudio(activeRoom.roomId, true); }}
+                  onRefresh={() => { void loadRoomStudio(activeRoom.roomId, true); }}
+                  onOpenReport={jumpToTurn} />}
+
+                {activeRoom && roomStudio && !topicExtras?.topicWithdrawn && roomStudio.tasks.map((task) => {
+                  const owner = activeRoom.participants.find(({ runId }) => runId === task.ownerRunId);
+                  const approval = studioUnsentCommandApproval(task, owner);
+                  if (!approval) return null;
+                  const busyKey = `approve-task-commands:${task.taskId}`;
+                  return (
+                    <section
+                      key={task.taskId}
+                      data-testid={`task-command-scope-card-${task.taskId}`}
+                      className="rounded-2xl border p-3 space-y-2 text-[12px]"
+                      style={{ background: 'var(--panel)', borderColor: 'var(--appr)', color: 'var(--text)' }}
+                    >
+                      <h3 className="font-semibold">{task.title} · 尚未投递</h3>
+                      <p>Codex 无法执行当前任务的命令禁用或白名单。可以核对后仅为本任务调整授权。</p>
+                      <StudioCommandApprovalDetails
+                        approval={approval}
+                        testId={{
+                          review: `task-command-scope-review-${task.taskId}`,
+                          confirm: `task-command-scope-confirm-${task.taskId}`,
+                        }}
+                        buttonLabel="确认允许沙箱内命令并创建新批次"
+                        busy={relayActionBusy === busyKey}
+                        disabled={Boolean(relayActionBusy || topicWorkflow?.paused)}
+                        onConfirm={() => {
+                          setRelayActionBusy(busyKey);
+                          void approveStudioTaskCommands(activeRoom.roomId, task.taskId, approval.confirmation)
+                            .then(async (res) => {
+                              pushToast('ok', res.waitingDependency
+                                ? '已批准当前任务命令权限，新批次等待上游验收'
+                                : '已批准当前任务命令权限，新批次已入队');
+                              await Promise.all([refreshSnapshot(), loadRoomStudio(activeRoom.roomId, true)]);
+                            })
+                            .catch((e) => pushToast('err', e instanceof Error ? e.message : '确认当前任务命令权限失败'))
+                            .finally(() => setRelayActionBusy(null));
+                        }}
+                      />
+                    </section>
+                  );
+                })}
+
+                {/* 底部计划逐项进度与阻塞原因条（免开抽屉、免逐人追问，直读 task.planDispatches + activePlanDispatchKey） */}
+                {roomDiagnosticsOpen && activeRoom && roomStudio && roomStudio.tasks.length > 0 && (() => {
+                  const activeGrp = roomStudio.groups[0];
+                  const planTasks = roomStudio.tasks.filter((t) => !activeGrp || t.groupId === activeGrp.groupId);
+                  if (planTasks.length === 0) return null;
+                  const doneCount = planTasks.filter((t) => t.displayStatus === 'done').length;
+                  return (
+                    <div
+                      data-testid="room-pinned-plan-strip"
+                      className="rounded-2xl border p-3 space-y-2 text-[12px]"
+                      style={{ background: 'var(--panel)', borderColor: activeRoom.status === 'executing' ? 'rgba(88,166,255,0.45)' : 'var(--border)' }}
+                    >
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                          <FolderGit2 className="w-3.5 h-3.5 shrink-0" style={{ color: '#8b5cf6' }} />
+                          <span className="font-semibold truncate" style={{ color: 'var(--text)' }}>
+                            分工与进展{activeGrp?.title ? ` · ${activeGrp.title}` : ''}
+                          </span>
+                          {activeRoom.status === 'executing' && (
+                            <span
+                              data-testid="room-executing-badge"
+                              className="px-1.5 py-0.5 rounded-full text-[10.5px] font-semibold"
+                              style={{ background: 'rgba(88,166,255,0.16)', color: 'var(--accent)' }}
+                            >
+                              执行协作
+                            </span>
+                          )}
+                          {activeGrp && (
+                            <span
+                              data-testid="room-pinned-integrated-badge"
+                              className="px-1.5 py-0.5 rounded-full text-[10.5px] font-semibold"
+                              style={{
+                                background: activeGrp.status === 'integrated' ? 'rgba(45,164,78,0.16)' : 'rgba(139,92,246,0.14)',
+                                color: activeGrp.status === 'integrated' ? '#2da44e' : '#8b5cf6',
+                              }}
+                            >
+                              {verifiedWorkflow?.delivered ? '交付已确认' : '交付核验中'}
+                            </span>
+                          )}
+                          <span className="text-[11px]" style={{ color: 'var(--muted)' }}>
+                            已完成 {doneCount}/{planTasks.length}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {roomDiagnosticsOpen && activeGrp && activeGrp.status === 'active' && (
+                            <button
+                              type="button"
+                              data-testid="room-pinned-dispatch-btn"
+                              disabled={oneClickDispatching}
+                              onClick={() => {
+                                setOneClickDispatching(true);
+                                void dispatchStudioPlan(activeRoom.roomId, { groupId: activeGrp.groupId })
+                                  .then(async (res) => {
+                                    pushToast(
+                                      res.blocked.length > 0 ? 'warn' : 'ok',
+                                      `一键下发完成：${res.dispatched.length} 项已入队，${res.queuedByDep.length} 项等依赖，${res.blocked.length} 项标红`
+                                    );
+                                    await Promise.all([loadRoomStudio(activeRoom.roomId, true), refreshSnapshot()]);
+                                  })
+                                  .catch((e) => pushToast('err', e instanceof Error ? e.message : '一键下发失败'))
+                                  .finally(() => setOneClickDispatching(false));
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg text-[11px] font-semibold cursor-pointer hover:opacity-90 disabled:opacity-45"
+                              style={{ background: '#2da44e', color: '#fff' }}
+                            >
+                              <Play className="w-3 h-3" />
+                              {oneClickDispatching ? '下发中…' : '一键下发'}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setStudioOpen((v) => !v);
+                              void loadRoomStudio(activeRoom.roomId, true);
+                            }}
+                            className="px-2 py-0.5 rounded-lg border text-[11px] cursor-pointer hover:opacity-85 shrink-0"
+                            style={{ background: 'var(--panel-2)', borderColor: 'var(--border)', color: 'var(--accent)' }}
+                          >
+                            {studioOpen ? '收起交付详情' : '交付详情'}
+                          </button>
+                        </div>
+                      </div>
+                      <div className="space-y-1">
+                        {planTasks.map((t) => {
+                          const planInfo = describeTaskPlanDispatch(t);
+                          const badgeLabel =
+                            planInfo?.label ??
+                            (t.displayStatus === 'done'
+                              ? '已完成'
+                              : t.blocked
+                                ? '已阻塞'
+                                : t.displayStatus === 'review'
+                                  ? '待审'
+                                  : t.displayStatus === 'in_progress'
+                                    ? '进行中'
+                                    : '待派发');
+                          const badgeColor =
+                            planInfo?.color ??
+                            (t.displayStatus === 'done'
+                              ? '#2da44e'
+                              : t.blocked
+                                ? 'var(--fail)'
+                                : t.displayStatus === 'in_progress'
+                                  ? 'var(--accent)'
+                                  : 'var(--muted)');
+                          const badgeBg =
+                            planInfo?.bg ??
+                            (t.displayStatus === 'done'
+                              ? 'rgba(45,164,78,0.15)'
+                              : t.blocked
+                                ? 'rgba(248,81,73,0.15)'
+                                : 'var(--panel-2)');
+                          const detailReason =
+                            planInfo?.reason ||
+                            (t.blocked ? t.blockedReason : undefined) ||
+                            t.needsReviewNotice ||
+                            t.pendingMissingSummary ||
+                            '';
+                          return (
+                            <button
+                              key={t.taskId}
+                              type="button"
+                              data-testid={`room-plan-task-${t.taskId}`}
+                              onClick={() => {
+                                setStudioOpen(true);
+                                setFocusedStudioTaskId(t.taskId);
+                              }}
+                              className="w-full px-2.5 py-1.5 rounded-xl border flex items-center justify-between gap-2 text-left cursor-pointer hover:opacity-90"
+                              style={{
+                                background: 'var(--bg)',
+                                borderColor:
+                                  t.blocked || planInfo?.dispatch.status === 'blocked'
+                                    ? 'rgba(248,81,73,0.45)'
+                                    : planInfo?.dispatch.status === 'waiting_dependency'
+                                      ? 'rgba(240,160,32,0.4)'
+                                      : 'var(--border)',
+                              }}
+                            >
+                              <div className="flex items-center gap-1.5 min-w-0 flex-1 flex-wrap">
+                                <span
+                                  className="px-1.5 py-0.5 rounded text-[10.5px] font-semibold shrink-0"
+                                  style={{ background: badgeBg, color: badgeColor }}
+                                >
+                                  {badgeLabel}
+                                </span>
+                                <ToolBadge tool={t.ownerTool} size="xs" />
+                                <span className="font-medium truncate" style={{ color: 'var(--text)' }}>
+                                  {t.title}
+                                </span>
+                                <span className="text-[10.5px] shrink-0" style={{ color: 'var(--muted)' }}>
+                                  ({t.ownerLabel})
+                                </span>
+                              </div>
+                              {detailReason && (
+                                <span
+                                  className="text-[11px] truncate max-w-[48%] shrink-0"
+                                  style={{
+                                    color:
+                                      t.blocked || planInfo?.dispatch.status === 'blocked'
+                                        ? 'var(--fail)'
+                                        : planInfo?.dispatch.status === 'waiting_dependency' || t.needsReviewNotice
+                                          ? 'var(--appr)'
+                                          : planInfo?.reused
+                                            ? '#2da44e'
+                                            : 'var(--muted)',
+                                  }}
+                                  title={detailReason}
+                                >
+                                  {detailReason}
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })()}
+
                 {roomDiagnosticsOpen && activeRoom && ['consensus', 'executing', 'capped', 'escalated', 'closed'].includes(activeRoom.status) && (
                   <div
                     className="rounded-xl border px-4 py-3 text-xs flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5"
@@ -6189,6 +6292,27 @@ export function App() {
                 )}
               </div>
             </div>
+
+            {/* 极简一屏工作室任务板（贴底部输入框正上方展开，便于直接核审分工与跟进交付） */}
+            {activeRoom && studioOpen && roomStudio && (roomStudio.groups.length > 0 || (roomStudio.drafts ?? []).length > 0) && (
+              <StudioBoard
+                roomId={activeRoom.roomId}
+                hostTerm={activeRoom.hostTerm ?? 1}
+                participants={activeRoom.participants}
+                studio={roomStudio}
+                draftOwnerChoices={studioDraftOwnerChoices}
+                draftCommandOptOuts={studioDraftCommandOptOuts}
+                onDraftCommandChoice={setStudioDraftCommandChoice}
+                loading={studioLoading}
+                focusedTaskId={focusedStudioTaskId}
+                onClearFocus={() => setFocusedStudioTaskId(null)}
+                onClose={() => setStudioOpen(false)}
+                onRefresh={async () => {
+                  await Promise.all([loadRoomStudio(activeRoom.roomId, true), refreshSnapshot()]);
+                }}
+                onToast={pushToast}
+              />
+            )}
 
             {/* 讨论组随时插话 / @点名执行 输入卡（含 WorkBuddy 手动取件核验条与「交给…」微调派单条） */}
             {activeRoom && (

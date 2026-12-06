@@ -2544,7 +2544,7 @@ export class HubServer {
       if (
         oldRelay.status === 'failed' &&
         !oldRelay.nativeRequestId &&
-        /^\[SESSION_LOCKED\]/.test(oldRelay.errorReason ?? '') &&
+        /(?:^|\[CODEX_SCOPE_NOT_STARTED\]\s*)\[SESSION_LOCKED\]/.test(oldRelay.errorReason ?? '') &&
         !this.relays.hasQueuedSuccessor(oldRelay)
       ) {
         try {
@@ -2934,36 +2934,70 @@ export class HubServer {
 
         case 'reassign_task': {
           if (!isHumanTriggered) {
-            return { type: 'reassign_task', ok: false, summary: '改派任务负责人仅限人类明确指示', error: 'forbidden' };
+            return { type: 'reassign_task', ok: false, summary: '改派任务负责人或验收人仅限人类明确指示', error: 'forbidden' };
           }
+          const beforeTask = this.studio.getTask(action.taskId);
           const reassigned = this.studio.reassignTask({
             roomId: room.roomId,
             taskId: action.taskId,
             ownerRunId: action.ownerRunId,
+            reviewerRunId: action.reviewerRunId,
             actorLabel: '🧠 主脑（按操作者指令）',
           });
+          const ownerChanged = !beforeTask || beforeTask.ownerRunId !== reassigned.ownerRunId;
+          const reviewerChanged = Boolean(
+            reassigned.reviewerRunId && (!beforeTask || beforeTask.reviewerRunId !== reassigned.reviewerRunId)
+          );
           if (action.notify !== false) {
-            const newOwner = room.participants.find((p) => p.runId === reassigned.ownerRunId);
-            if (newOwner && newOwner.tool && newOwner.tool !== 'dsh' && newOwner.tool !== 'workbuddy') {
-              this.enqueueRoomRelay({
-                roomId: room.roomId,
-                groupId: reassigned.groupId,
-                taskId: reassigned.taskId,
-                fromRunId: 'brain',
-                fromLabel: '🧠 主脑 · DSH Flash',
-                toRunId: newOwner.runId,
-                kind: 'mention_handoff',
-                idempotencyKey: `brain_reassign:${req.requestId}:${reassigned.taskId}`,
-                content: `操作者已将任务卡 ${reassigned.taskId}「${reassigned.title}」改派给你接手。${action.instruction ? `\n要求：${action.instruction}` : ''}\n交付物：${reassigned.deliverable}`,
-                actorKind: 'human',
-              });
+            if (ownerChanged) {
+              const newOwner = room.participants.find((p) => p.runId === reassigned.ownerRunId);
+              if (newOwner && newOwner.tool && newOwner.tool !== 'dsh' && newOwner.tool !== 'workbuddy') {
+                const allowWriteText =
+                  reassigned.authScope.allowWrite.length > 0
+                    ? reassigned.authScope.allowWrite.join('、')
+                    : '只读（无写目录）';
+                this.enqueueRoomRelay({
+                  roomId: room.roomId,
+                  groupId: reassigned.groupId,
+                  taskId: reassigned.taskId,
+                  fromRunId: 'brain',
+                  fromLabel: '🧠 主脑 · DSH Flash',
+                  toRunId: newOwner.runId,
+                  kind: 'mention_handoff',
+                  idempotencyKey: `brain_reassign:${req.requestId}:${reassigned.taskId}`,
+                  content: `操作者已将任务卡 ${reassigned.taskId}「${reassigned.title}」改派给你接手。${action.instruction ? `\n要求：${action.instruction}` : ''}\n独立验收人：${reassigned.reviewerLabel ?? '待指定'}（严禁自审）\n授权写目录：${allowWriteText}\n交付物：${reassigned.deliverable}`,
+                  actorKind: 'human',
+                });
+              }
+            }
+            if (reviewerChanged && reassigned.currentStep === 'integration_review' && reassigned.latestHandoff) {
+              const newReviewer = room.participants.find((p) => p.runId === reassigned.reviewerRunId);
+              if (newReviewer && newReviewer.tool && newReviewer.tool !== 'dsh' && newReviewer.tool !== 'workbuddy') {
+                const h = reassigned.latestHandoff;
+                this.enqueueRoomRelay({
+                  roomId: room.roomId,
+                  groupId: reassigned.groupId,
+                  taskId: reassigned.taskId,
+                  fromRunId: 'brain',
+                  fromLabel: '🧠 主脑 · DSH Flash',
+                  toRunId: newReviewer.runId,
+                  kind: 'mention_review',
+                  idempotencyKey: `brain_reassign_review:${req.requestId}:${reassigned.taskId}:v${h.handoffRev}`,
+                  content: `操作者已将任务卡 ${reassigned.taskId}「${reassigned.title}」独立验收人调整为你，请复核 V${h.handoffRev} 交付物（严禁自审）：\n- 相对路径：${h.relPath}\n- SHA-256：${h.contentHash}\n- 摘要：${h.summary ?? '见交付文档'}\n核验后请调用 studio_review_task 或在群内提交评审结论。`,
+                  actorKind: 'human',
+                });
+              }
             }
           }
+          const writeSummary =
+            reassigned.authScope.allowWrite.length > 0
+              ? `授权写目录：${reassigned.authScope.allowWrite.join('、')}`
+              : '授权写目录：无（只读）';
           return {
             type: 'reassign_task',
             ok: true,
             targetId: reassigned.taskId,
-            summary: `已将 ${reassigned.taskId} 改派给 ${reassigned.ownerLabel}`,
+            summary: `已联动更新 ${reassigned.taskId}：负责人 ${reassigned.ownerLabel} · 独立验收人 ${reassigned.reviewerLabel ?? '未指定'} · ${writeSummary}`,
           };
         }
 
@@ -4824,12 +4858,47 @@ export class HubServer {
         const rid = decodeURIComponent(studioTaskReassignMatch[1]!);
         const tid = decodeURIComponent(studioTaskReassignMatch[2]!);
         const body = await this.readJsonBody(req);
+        if (actor.actorKind !== 'human') {
+          return this.sendJson(res, 403, { error: '只有操作者可以改派任务或更新写目录' });
+        }
+        if (body.allowWrite !== undefined &&
+            (!Array.isArray(body.allowWrite) || !body.allowWrite.every((dir: unknown) => typeof dir === 'string' && dir.trim()))) {
+          return this.sendJson(res, 400, { error: '授权写目录必须是一组非空路径' });
+        }
+        const beforeTask = this.studio.getTask(tid);
         const task = this.studio.reassignTask({
           roomId: rid,
           taskId: tid,
-          ownerRunId: String(body.ownerRunId ?? ''),
+          ownerRunId: body.ownerRunId ? String(body.ownerRunId) : undefined,
+          reviewerRunId: body.reviewerRunId ? String(body.reviewerRunId) : undefined,
+          allowWrite: Array.isArray(body.allowWrite) ? body.allowWrite.map((d: unknown) => String(d)) : undefined,
           actorLabel: actor.actorKind === 'human' ? '你（操作者）' : actor.actorId,
         });
+        // 若任务已在待独立验收阶段且更换了验收人，自动补发复核接力给新验收人
+        if (
+          task.currentStep === 'integration_review' &&
+          task.latestHandoff &&
+          task.reviewerRunId &&
+          task.reviewerRunId !== beforeTask?.reviewerRunId
+        ) {
+          const roomObj = this.rooms.getRoom(rid);
+          const newReviewer = roomObj?.participants.find((p) => p.runId === task.reviewerRunId);
+          if (newReviewer && newReviewer.tool && newReviewer.tool !== 'dsh' && newReviewer.tool !== 'workbuddy') {
+            const h = task.latestHandoff;
+            this.enqueueRoomRelay({
+              roomId: rid,
+              groupId: task.groupId,
+              taskId: task.taskId,
+              fromRunId: 'human',
+              fromLabel: actor.actorKind === 'human' ? '你（操作者）' : actor.actorId,
+              toRunId: newReviewer.runId,
+              kind: 'mention_review',
+              idempotencyKey: `human_reassign_review:${task.taskId}:${task.revision}:v${h.handoffRev}`,
+              content: `操作者已将任务卡 ${task.taskId}「${task.title}」独立验收人调整为你，请复核 V${h.handoffRev} 交付物（严禁自审）：\n- 相对路径：${h.relPath}\n- SHA-256：${h.contentHash}\n- 摘要：${h.summary ?? '见交付文档'}\n核验后请调用 studio_review_task 或在群内提交评审结论。`,
+              actorKind: 'human',
+            });
+          }
+        }
         return this.sendJson(res, 200, { ok: true, task });
       }
 

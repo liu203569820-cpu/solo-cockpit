@@ -566,19 +566,20 @@ export async function addStudioTask(
 export async function reassignStudioTask(
   roomId: string,
   taskId: string,
-  ownerRunId: string
+  target: string | { ownerRunId?: string; reviewerRunId?: string; allowWrite?: string[] }
 ): Promise<{ ok: boolean; task: import('@cockpit/contracts').StudioTaskRecord }> {
+  const payload = typeof target === 'string' ? { ownerRunId: target } : target;
   const res = await fetch(
     apiUrl(`/api/rooms/${encodeURIComponent(roomId)}/studio/tasks/${encodeURIComponent(taskId)}/reassign`),
     {
       method: 'POST',
       credentials: 'same-origin',
       headers: writeHeaders(true),
-      body: JSON.stringify({ ownerRunId }),
+      body: JSON.stringify(payload),
     }
   );
   const data = (await res.json().catch(() => ({}))) as { ok?: boolean; task?: import('@cockpit/contracts').StudioTaskRecord; error?: string };
-  if (!res.ok || !data.task) throw new Error(data.error ?? `改派负责人失败 (${res.status})`);
+  if (!res.ok || !data.task) throw new Error(data.error ?? `改派任务失败 (${res.status})`);
   return { ok: true, task: data.task };
 }
 

@@ -13,6 +13,7 @@ import { basename, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { type ChannelErrorCode, type ExternalChatToolItem, type ExternalToolKind, redactText } from '@cockpit/contracts';
 import { captureCodexSandboxRestore, resolveCodexTaskSandbox, type CodexSessionSandboxBaseline, type CodexTaskSandbox } from './codex-task-scope.js';
+import { autoReleaseCodexStaticLocks } from './codex-lock-release.js';
 
 /**
  * 通道错误精准分类（杜绝把权限拒绝或底层 EBUSY/EACCES 一律甩锅为「你打开了该对话」）：
@@ -68,6 +69,7 @@ import {
   formatAntigravityModelAndEffort,
   formatEffortLabel,
   formatModelLabel,
+  isCodexWriterLocked,
   readAntigravityLatestThinking,
   readAntigravitySourceMeta,
   readCodexThreadMeta,
@@ -618,7 +620,7 @@ async function sendCodexMessageOnce(
     };
 
     if (resumeSessionId) {
-      try {
+      const doThreadResume = async () => {
         // 严禁在 thread/resume 中覆盖 model，完整保留原线程原本的模型、档位与权限策略！
         const res = (await callRpc('thread/resume', {
           threadId: resumeSessionId, ...(opts.taskSandbox ? {} : { cwd: effectiveCwd }),
@@ -641,75 +643,126 @@ async function sendCodexMessageOnce(
           'resumed',
           `已直连原对话（${formatModelLabel(activeRawModel) ?? activeRawModel ?? '原会话模型'}${activeRawEffort ? ` · ${formatEffortLabel(activeRawEffort)}` : ''}）`
         );
-      } catch (resumeErr) {
-        const errText = parseRpcErrorText(resumeErr);
-        const classified = classifyChannelError(errText, { writerLocked: Boolean(sourceMeta?.writerLocked) });
-        if (!allowFallback) {
-          if (classified.code === 'SESSION_LOCKED') {
-            throw new Error(
-              `[SESSION_LOCKED] Codex 原对话「${sourceMeta?.title || resumeSessionId.slice(0, 8)}」存在写锁冲突（绝不强杀软件）。请选择：① 等待该对话空闲后重试，或 ② 开启「分支续聊（官方 thread/fork）」继承全部上下文继续。`
-            );
+      };
+
+      try {
+        await doThreadResume();
+      } catch (firstResumeErr) {
+        let resumeErr: unknown = firstResumeErr;
+        let autoUnlockNote = '';
+        const firstErrText = parseRpcErrorText(firstResumeErr);
+        const hasRealOsLock = Boolean(sourceMeta?.writerLocked || isCodexWriterLocked(resumeSessionId));
+        const firstClassified = classifyChannelError(firstErrText, { writerLocked: hasRealOsLock });
+
+        // 已启用自动恢复时，命中真实本地 Codex 桌面端静态写锁时，自动检测全机无运行中对话 → 安全重启桌面端释放锁 → 在 2.5s 空锁窗口内原地重试直连
+        if (
+          firstClassified.code === 'SESSION_LOCKED' &&
+          hasRealOsLock &&
+          process.platform === 'win32' &&
+          process.env.COCKPIT_AUTO_RELEASE_CODEX_LOCK === '1'
+        ) {
+          opts.onProgress?.('unlocking', '检测到 Codex 桌面端静态写锁，正在确认全部对话闲置后自动重启释放锁…');
+          try {
+            const unlockRes = await autoReleaseCodexStaticLocks({
+              targetSessionId: resumeSessionId,
+              relaunch: true,
+              relaunchDelayMs: 2500,
+            });
+            if (unlockRes.ok) {
+              opts.onProgress?.(
+                'unlocked',
+                `已自动释放 ${unlockRes.releasedLockCount} 把 Codex 静态缓存锁（2.5s 后自动重开桌面端），正在直连原对话…`
+              );
+              try {
+                await doThreadResume();
+                resumeErr = null;
+              } catch (retryErr) {
+                resumeErr = retryErr;
+                autoUnlockNote = '已自动重启 Codex 桌面端释放锁，但重新直连仍失败';
+              }
+            } else {
+              autoUnlockNote = unlockRes.error || '未能自动释放 Codex 静态缓存锁';
+            }
+          } catch (unlockErr) {
+            autoUnlockNote = redactText(unlockErr instanceof Error ? unlockErr.message : String(unlockErr)).slice(0, 160);
           }
-          if (classified.code === 'PERMISSION_DENIED') {
-            throw new Error(
-              `[PERMISSION_DENIED] Codex 原对话「${sourceMeta?.title || resumeSessionId.slice(0, 8)}」权限被拒绝：${errText}`
-            );
-          }
-          if (classified.code === 'NEEDS_REVIEW') {
-            throw new Error(
-              `[NEEDS_REVIEW] Codex 原对话「${sourceMeta?.title || resumeSessionId.slice(0, 8)}」原因待核对（底层 EBUSY/EACCES 无法定性，不误报为窗口占用）：${errText}`
-            );
-          }
-          throw new Error(`无法直连 Codex 原对话「${sourceMeta?.title || resumeSessionId.slice(0, 8)}」：${errText}`);
-        }
-        resumedOriginal = false;
-        // 优先使用官方 thread/fork 无损分支原对话（100% 完整继承全部历史上下文、模型与权限，不受桌面端写入锁互斥限制！）
-        try {
-          opts.onProgress?.(
-            'handoff',
-            `原对话正被桌面端占用，正通过官方 thread/fork 无损分支出同模型正式会话…`
-          );
-          const forkParams: Record<string, unknown> = {
-            threadId: resumeSessionId,
-            cwd: effectiveCwd,
-            excludeTurns: true,
-          };
-          if (activeRawModel) forkParams.model = activeRawModel;
-          if (sourceMeta?.approvalPolicy) forkParams.approvalPolicy = sourceMeta.approvalPolicy;
-          if (sourceMeta?.sandboxMode) forkParams.sandbox = sourceMeta.sandboxMode;
-          const forkRes = (await callRpc('thread/fork', forkParams, 25_000)) as {
-            thread?: { id?: string; model?: string; reasoningEffort?: string };
-            threadId?: string;
-            model?: string;
-            reasoningEffort?: string;
-          };
-          const forkedId = forkRes?.thread?.id ?? forkRes?.threadId ?? '';
-          if (forkedId) {
-            threadId = forkedId;
-            createdFormalThread = true;
-            if (!activeRawModel && typeof forkRes?.model === 'string') activeRawModel = forkRes.model;
-            if (!activeRawEffort && typeof forkRes?.reasoningEffort === 'string') activeRawEffort = forkRes.reasoningEffort;
-            // fork 已完整继承原对话历史，直接发送干净的本轮消息即可！
-            effectiveMessage = opts.message;
-            fallbackReason =
-              classified.code === 'SESSION_LOCKED'
-                ? '原对话存在 Codex 写入锁冲突（绝不强杀软件），已通过官方 thread/fork 在同项目下无损分支出同模型正式会话（完整继承原对话全部历史；重启/刷新 Codex Desktop 可见，或在右侧实时查看；如要写回原对话请等待其空闲后重试）'
-                : `原对话暂无法直接续接（${classified.userMessage}），已无损分支出同模型正式会话`;
-          }
-        } catch {
-          threadId = '';
         }
 
-        if (!threadId) {
-          fallbackReason =
-            classified.code === 'SESSION_LOCKED'
-              ? '原对话存在写入锁冲突（绝不强杀软件），已用相同模型与档位在同项目下启动正式续聊会话'
-              : `原对话暂无法直接续接（${classified.userMessage}），已用相同模型启动正式续聊会话`;
-          effectiveMessage = buildHandoffPrompt('Codex', 'codex', resumeSessionId, sourceMeta?.title, opts.message, 8);
-          opts.onProgress?.(
-            'handoff',
-            `原对话被桌面端占用，已用 ${formatModelLabel(activeRawModel) ?? activeRawModel ?? '同模型'} 启动正式续聊…`
-          );
+        if (resumeErr) {
+          const errText = parseRpcErrorText(resumeErr);
+          const classified = classifyChannelError(errText, {
+            writerLocked: Boolean(sourceMeta?.writerLocked || isCodexWriterLocked(resumeSessionId)),
+          });
+          if (!allowFallback) {
+            if (classified.code === 'SESSION_LOCKED') {
+              const detailSuffix = autoUnlockNote
+                ? `；自动恢复详情：${autoUnlockNote}`
+                : '';
+              throw new Error(
+                `[SESSION_LOCKED] Codex 原对话「${sourceMeta?.title || resumeSessionId.slice(0, 8)}」存在写锁冲突${detailSuffix}。请选择：① 等待运行中对话空闲后点「重启 Codex 释放锁并重试」，或 ② 开启「分支续聊（官方 thread/fork）」继承全部上下文继续。`
+              );
+            }
+            if (classified.code === 'PERMISSION_DENIED') {
+              throw new Error(
+                `[PERMISSION_DENIED] Codex 原对话「${sourceMeta?.title || resumeSessionId.slice(0, 8)}」权限被拒绝：${errText}`
+              );
+            }
+            if (classified.code === 'NEEDS_REVIEW') {
+              throw new Error(
+                `[NEEDS_REVIEW] Codex 原对话「${sourceMeta?.title || resumeSessionId.slice(0, 8)}」原因待核对（底层 EBUSY/EACCES 无法定性，不误报为窗口占用）：${errText}`
+              );
+            }
+            throw new Error(`无法直连 Codex 原对话「${sourceMeta?.title || resumeSessionId.slice(0, 8)}」：${errText}`);
+          }
+          resumedOriginal = false;
+          // 优先使用官方 thread/fork 无损分支原对话（100% 完整继承全部历史上下文、模型与权限，不受桌面端写入锁互斥限制！）
+          try {
+            opts.onProgress?.(
+              'handoff',
+              `原对话正被桌面端占用，正通过官方 thread/fork 无损分支出同模型正式会话…`
+            );
+            const forkParams: Record<string, unknown> = {
+              threadId: resumeSessionId,
+              cwd: effectiveCwd,
+              excludeTurns: true,
+            };
+            if (activeRawModel) forkParams.model = activeRawModel;
+            if (sourceMeta?.approvalPolicy) forkParams.approvalPolicy = sourceMeta.approvalPolicy;
+            if (sourceMeta?.sandboxMode) forkParams.sandbox = sourceMeta.sandboxMode;
+            const forkRes = (await callRpc('thread/fork', forkParams, 25_000)) as {
+              thread?: { id?: string; model?: string; reasoningEffort?: string };
+              threadId?: string;
+              model?: string;
+              reasoningEffort?: string;
+            };
+            const forkedId = forkRes?.thread?.id ?? forkRes?.threadId ?? '';
+            if (forkedId) {
+              threadId = forkedId;
+              createdFormalThread = true;
+              if (!activeRawModel && typeof forkRes?.model === 'string') activeRawModel = forkRes.model;
+              if (!activeRawEffort && typeof forkRes?.reasoningEffort === 'string') activeRawEffort = forkRes.reasoningEffort;
+              // fork 已完整继承原对话历史，直接发送干净的本轮消息即可！
+              effectiveMessage = opts.message;
+              fallbackReason =
+                classified.code === 'SESSION_LOCKED'
+                  ? `原对话存在 Codex 写入锁冲突${autoUnlockNote ? `（${autoUnlockNote}）` : ''}，已通过官方 thread/fork 在同项目下无损分支出同模型正式会话（完整继承原对话全部历史；重启/刷新 Codex Desktop 可见，或在右侧实时查看；如要写回原对话请等待其空闲后重试）`
+                  : `原对话暂无法直接续接（${classified.userMessage}），已无损分支出同模型正式会话`;
+            }
+          } catch {
+            threadId = '';
+          }
+
+          if (!threadId) {
+            fallbackReason =
+              classified.code === 'SESSION_LOCKED'
+                ? `原对话存在写入锁冲突${autoUnlockNote ? `（${autoUnlockNote}）` : ''}，已用相同模型与档位在同项目下启动正式续聊会话`
+                : `原对话暂无法直接续接（${classified.userMessage}），已用相同模型启动正式续聊会话`;
+            effectiveMessage = buildHandoffPrompt('Codex', 'codex', resumeSessionId, sourceMeta?.title, opts.message, 8);
+            opts.onProgress?.(
+              'handoff',
+              `原对话被桌面端占用，已用 ${formatModelLabel(activeRawModel) ?? activeRawModel ?? '同模型'} 启动正式续聊…`
+            );
+          }
         }
       }
     }

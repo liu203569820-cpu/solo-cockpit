@@ -9,12 +9,13 @@ import {
   type FileConflictPeer,
 } from './WorktreeDiffDrawer.js';
 
-export function WorkflowSwimlanes({ room, studio, onOpenTask, onOpenReport, onOpenStudioBoard }: {
+export function WorkflowSwimlanes({ room, studio, onOpenTask, onOpenReport, onOpenStudioBoard, onRefresh }: {
   room: RoomRecord;
   studio: RoomStudioResponse;
   onOpenTask: (taskId: string) => void;
   onOpenReport: (turnId: string) => void;
   onOpenStudioBoard?: () => void;
+  onRefresh?: () => void;
 }) {
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [showDependencies, setShowDependencies] = useState(false);
@@ -50,6 +51,11 @@ export function WorkflowSwimlanes({ room, studio, onOpenTask, onOpenReport, onOp
         <div className="text-xs space-y-1"><h2 className="font-semibold">分工与执行泳道</h2><p style={{ color: 'var(--muted)' }}>各项分别推进；返工与异常只暂停受影响任务，独立任务照常推进。</p></div>
         <div className="flex items-center gap-2.5 flex-wrap">
           <label className="text-xs flex items-center gap-1 cursor-pointer"><input type="checkbox" checked={showDependencies} onChange={(e) => setShowDependencies(e.target.checked)} />展开依赖与阻塞</label>
+          {onRefresh && (
+            <button type="button" data-testid="workflow-refresh-btn" onClick={onRefresh} className="px-2 py-1 rounded-lg border text-xs cursor-pointer hover:opacity-85" style={{ borderColor: 'var(--border)', color: 'var(--muted)', background: 'var(--panel-2)' }}>
+              刷新泳道
+            </button>
+          )}
           {onOpenStudioBoard && (
             <button type="button" data-testid="workflow-open-studio-board" onClick={onOpenStudioBoard} className="px-2.5 py-1 rounded-lg border text-xs cursor-pointer hover:opacity-85" style={{ borderColor: 'var(--accent)', color: 'var(--accent)', background: 'var(--panel-2)' }}>
               交件与验收面板
@@ -71,6 +77,34 @@ export function WorkflowSwimlanes({ room, studio, onOpenTask, onOpenReport, onOp
                 <th className="text-left font-normal py-1 pr-2 align-top">
                   <div className="font-medium">{lane.task.ownerLabel}</div>
                   <div style={{ color: 'var(--muted)' }}>{lane.task.title}</div>
+                  <div className="text-[10.5px] mt-0.5 flex items-center gap-1.5 flex-wrap" style={{ color: 'var(--muted)' }}>
+                    <span
+                      style={{
+                        color:
+                          lane.task.reviewerRunId && lane.task.reviewerRunId === lane.task.ownerRunId
+                            ? 'var(--fail)'
+                            : 'var(--muted)',
+                      }}
+                    >
+                      验收：{lane.task.reviewerLabel || '待指定'}
+                      {lane.task.reviewerRunId && lane.task.reviewerRunId === lane.task.ownerRunId ? '（自审冲突）' : ''}
+                    </span>
+                    <span
+                      className="px-1 rounded text-[10px]"
+                      style={{
+                        background:
+                          lane.task.authScope.allowWrite.length > 0 ? 'rgba(45,164,78,0.14)' : 'rgba(240,160,32,0.16)',
+                        color: lane.task.authScope.allowWrite.length > 0 ? '#2da44e' : 'var(--appr)',
+                      }}
+                      title={
+                        lane.task.authScope.allowWrite.length > 0
+                          ? `授权写目录：${lane.task.authScope.allowWrite.join('、')}`
+                          : '当前任务无授权写目录（只读）'
+                      }
+                    >
+                      {lane.task.authScope.allowWrite.length > 0 ? '可写' : '只读'}
+                    </span>
+                  </div>
                   <div className="flex items-center gap-1 flex-wrap mt-1">
                     {lane.worktreeBranch && (
                       <span

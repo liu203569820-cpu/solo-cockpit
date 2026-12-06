@@ -274,7 +274,9 @@ export class RelayLedger {
 
   findPreStartSessionLock(relay: RoomRelayRecord): string | undefined {
     if (relay.nativeRequestId) return undefined;
-    if (relay.errorReason?.startsWith('[SESSION_LOCKED]')) return relay.errorReason;
+    const isPreStartLock = (reason?: string) =>
+      /(?:^|\[CODEX_SCOPE_NOT_STARTED\]\s*)\[SESSION_LOCKED\]/.test(reason ?? '');
+    if (isPreStartLock(relay.errorReason)) return relay.errorReason;
     if (!relay.relayTurnId || !relay.errorReason?.startsWith('重启后先核对原请求')) return undefined;
     // Older Hub versions overwrote the displayed error on boot. Use the last
     // bound non-restart transition from the append-only event history.
@@ -290,7 +292,7 @@ export class RelayLedger {
         AND reason IS NOT NULL AND reason NOT LIKE '重启后先核对原请求%'
       ORDER BY global_seq DESC LIMIT 1`)
       .get(relay.roomId, relay.relayTurnId, relay.relayId) as { reason: string } | undefined;
-    return previous?.reason.startsWith('[SESSION_LOCKED]') ? previous.reason : undefined;
+    return isPreStartLock(previous?.reason) ? previous!.reason : undefined;
   }
 
   requireSandboxRestore(relayId: string): void {

@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { listAllLocalSessions } from './session-scanner.js';
+import { haveCodexLocksFinished, listAllLocalSessions } from './session-scanner.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -29,6 +29,7 @@ export interface CodexRestartResult {
 export interface CodexRestartDeps {
   lockDir?: string;
   platform?: NodeJS.Platform;
+  confirmLockedThreadsFinished?: (ids: string[]) => boolean;
   findActiveThreads?: () => Array<{ sessionId: string; title: string }>;
   inspectLocks?: (lockDir?: string) => CodexLockSnapshot;
   stopCodexDesktopProcesses?: () => Promise<number[]>;
@@ -289,4 +290,56 @@ export async function restartCodexDesktopToReleaseLocks(
     relaunchScheduled,
     appId,
   };
+}
+
+let inFlightAutoRelease: Promise<CodexRestartResult> | null = null;
+
+/**
+ * 方案 B 自动自愈单飞锁入口：
+ * - 多条 Codex 派单并发撞上静态缓存写锁时共享同一次重启释放锁动作，绝不重复强停/重开；
+ * - 仍严格遵守全空闲 fail-closed 护栏（有任意真正在跑的 Codex 对话立即拒绝重启）。
+ */
+export async function autoReleaseCodexStaticLocks(
+  opts: {
+    targetSessionId?: string;
+    relaunch?: boolean;
+    relaunchDelayMs?: number;
+  } = {},
+  deps?: CodexRestartDeps
+): Promise<CodexRestartResult> {
+  const locked = (deps?.inspectLocks ?? inspectCodexWriterLocks)(deps?.lockDir).lockedSessionIds;
+  const target = opts.targetSessionId?.trim();
+  if (!target || !locked.includes(target) || !(deps?.confirmLockedThreadsFinished ?? haveCodexLocksFinished)(locked)) {
+    return {
+      ok: false, error: '未能确认目标及所有持有写锁的会话均已结束，保留当前桌面进程。',
+      lockedBefore: locked.length, lockedAfter: locked.length, releasedLockCount: 0, targetUnlocked: false,
+      stoppedPids: [], relaunched: false, relaunchScheduled: false,
+    };
+  }
+  if (deps) {
+    return await restartCodexDesktopToReleaseLocks(opts, deps);
+  }
+  if (!inFlightAutoRelease) {
+    inFlightAutoRelease = restartCodexDesktopToReleaseLocks({
+      targetSessionId: opts.targetSessionId,
+      relaunch: opts.relaunch !== false,
+      relaunchDelayMs: opts.relaunchDelayMs ?? 2500,
+    }).finally(() => {
+      inFlightAutoRelease = null;
+    });
+  }
+  const res = await inFlightAutoRelease;
+  const targetId = opts.targetSessionId?.trim();
+  if (res.ok && targetId) {
+    const snap = inspectCodexWriterLocks();
+    if (snap.lockedSessionIds.includes(targetId)) {
+      return {
+        ...res,
+        ok: false,
+        targetUnlocked: false,
+        error: '已重启 Codex 桌面端，但目标会话写锁仍未释放（可能被其他终端 CLI 持有）',
+      };
+    }
+  }
+  return res;
 }

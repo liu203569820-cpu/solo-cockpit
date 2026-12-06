@@ -65,7 +65,8 @@ export type RoomBrainAction =
   | {
       type: 'reassign_task';
       taskId: string;
-      ownerRunId: string;
+      ownerRunId?: string;
+      reviewerRunId?: string;
       notify?: boolean;
       instruction?: string;
     }
@@ -266,7 +267,7 @@ export function buildRoomBrainPrompt(opts: {
 
   const humanOnlyActions = [
     '- {"type":"broadcast_members","content":"同时通知全部在线重型工兵的内容"}',
-    '- {"type":"reassign_task","taskId":"<taskId>","ownerRunId":"<新负责人runId>","notify":true,"instruction":"交接要求"}',
+    '- {"type":"reassign_task","taskId":"<taskId>","ownerRunId":"<可选，新负责人runId>","reviewerRunId":"<可选，新独立验收人runId>","notify":true,"instruction":"交接要求"}  （改派负责人会自动联动避让自审切换独立验收人，任务保持已授权目录；也可单独改派验收人，若任务已在待验收态会自动通知新验收人复核，且实时刷新执行泳道）',
     '- {"type":"dispatch_plan"}  （仅当操作者明确要求立即下发计划/开干且存在待下发方案时使用）',
     '- {"type":"quick_complete","summary":"结案说明"}  （仅当操作者明确要求直接结案/确认交付时使用）',
     '- {"type":"restart_codex_desktop","relayId":"<可选，卡在SESSION_LOCKED的relayId>"}  （仅当操作者明确指示“重启 Codex 释放锁/解除占用”时使用；会自动核查全部 Codex 对话空闲后安全重启并自动重试）',

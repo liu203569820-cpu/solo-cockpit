@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -713,7 +713,7 @@ test('E2E-5: 方案 B 安全重启 Codex 释放锁——HTTP 人工鉴权 + 防�
         'timeout_needs_review',
         'idem_codex_lock_1',
         '请检查配置文件',
-        '[SESSION_LOCKED] 目标 Codex 桌面端会话已被占用',
+        '[CODEX_SCOPE_NOT_STARTED] [SESSION_LOCKED] 目标 Codex 桌面端会话已被占用',
         now,
         now
       );
@@ -823,6 +823,136 @@ test('E2E-5: 方案 B 安全重启 Codex 释放锁——HTTP 人工鉴权 + 防�
       { type: 'restart_codex_desktop', targetSessionId: 'sess_codex_lock_1' }
     );
     assert.equal(explicitHuman.ok, true);
+  } finally {
+    await runner.stop();
+    await hub.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('E2E-6: 任务改派全联动——改派负责人自动避让自审切验收人、保留任务已有授权、支持单独改验收人并广播泳道刷新事件', async () => {
+  const { dir, hub, runner, url, nodeId, humanHdrs, mcpHdrs } = await setupHubWithRunner();
+  try {
+    const repoCwd = join(dir, 'project-repo');
+    mkdirSync(repoCwd, { recursive: true });
+    const { room } = hub.db.transaction(() =>
+      hub.rooms.openRoomInTx({
+        topic: '改派联动验证',
+        question: '验证改派负责人自动联动验收人与写目录',
+        playbook: 'roundtable',
+        unsealed: true,
+        maxRounds: 4,
+        participants: [
+          {
+            runId: 'seat_host',
+            taskId: 't_1',
+            nodeId,
+            profileId: 'antigravity-acp',
+            roleLabel: '① 主持人',
+            seatNumber: 1,
+            tool: 'antigravity',
+            cwd: repoCwd,
+          },
+          {
+            runId: 'seat_codex',
+            taskId: 't_2',
+            nodeId,
+            profileId: 'codex-app-server',
+            roleLabel: '② Codex',
+            seatNumber: 2,
+            tool: 'codex',
+            cwd: repoCwd,
+          },
+          {
+            runId: 'seat_readonly',
+            taskId: 't_3',
+            nodeId,
+            profileId: 'antigravity-acp',
+            roleLabel: '③ 只读轻评审',
+            seatNumber: 3,
+            tool: 'antigravity',
+          },
+        ],
+      })
+    );
+
+    const started = hub.studio.startStudioGroup({
+      roomId: room.roomId,
+      actorId: 'human',
+      tasks: [
+        {
+          title: '交互细则（原为只读席位，验收人为主持人）',
+          deliverable: 'spec.md',
+          ownerRunId: 'seat_readonly',
+          reviewerRunId: 'seat_host',
+          authScope: { allowWrite: [], allowWriteDefault: false },
+        },
+      ],
+    });
+    const task = started.tasks[0]!;
+    assert.equal(task.ownerRunId, 'seat_readonly');
+    assert.equal(task.reviewerRunId, 'seat_host');
+    assert.deepEqual(task.authScope.allowWrite, []);
+
+    // 将原只读任务改派给原验收人 seat_host：必须自动联动切换验收人为 seat_codex（防自审），并保留本任务的只读权限
+    for (const update of [{ ownerRunId: 'seat_host' }, { reviewerRunId: 'seat_codex' }, { allowWrite: [repoCwd] }]) {
+      const denied = await fetch(`${url}/api/rooms/${room.roomId}/studio/tasks/${task.taskId}/reassign`, {
+        method: 'POST', headers: mcpHdrs, body: JSON.stringify(update),
+      });
+      assert.equal(denied.status, 403);
+    }
+    const res1 = await fetch(`${url}/api/rooms/${room.roomId}/studio/tasks/${task.taskId}/reassign`, {
+      method: 'POST',
+      headers: { ...humanHdrs, 'content-type': 'application/json' },
+      body: JSON.stringify({ ownerRunId: 'seat_host' }),
+    });
+    assert.equal(res1.status, 200);
+    const body1 = (await res1.json()) as {
+      ok: boolean;
+      task: { ownerRunId: string; reviewerRunId?: string; reviewerLabel?: string; authScope: { allowWrite: string[]; allowWriteDefault: boolean } };
+    };
+    assert.equal(body1.task.ownerRunId, 'seat_host');
+    assert.equal(body1.task.reviewerRunId, 'seat_codex', '改派给原验收人时必须自动避让自审，切换为其他在线成员');
+    assert.deepEqual(body1.task.authScope.allowWrite, []);
+    assert.equal(body1.task.authScope.allowWriteDefault, false);
+
+    // 验证发射了带 studioTaskUpdated 的通知事件以驱动前端泳道即时刷新
+    const evRow = hub.db.db
+      .prepare("SELECT body_json FROM events WHERE room_id = ? AND kind = 'system.notice' ORDER BY global_seq DESC LIMIT 1")
+      .get(room.roomId) as { body_json?: string } | undefined;
+    const evBody = JSON.parse(evRow?.body_json ?? '{}') as { studioTaskUpdated?: boolean; reviewerRunId?: string };
+    assert.equal(evBody.studioTaskUpdated, true);
+    assert.equal(evBody.reviewerRunId, 'seat_codex');
+
+    // 支持单独改派独立验收人（且禁止改派为当前负责人）
+    const selfReviewRes = await fetch(`${url}/api/rooms/${room.roomId}/studio/tasks/${task.taskId}/reassign`, {
+      method: 'POST',
+      headers: { ...humanHdrs, 'content-type': 'application/json' },
+      body: JSON.stringify({ reviewerRunId: 'seat_host' }),
+    });
+    assert.notEqual(selfReviewRes.status, 200, '显式把验收人改成与负责人相同时必须拒绝自审');
+
+    const res2 = await fetch(`${url}/api/rooms/${room.roomId}/studio/tasks/${task.taskId}/reassign`, {
+      method: 'POST',
+      headers: { ...humanHdrs, 'content-type': 'application/json' },
+      body: JSON.stringify({ reviewerRunId: 'seat_readonly' }),
+    });
+    assert.equal(res2.status, 200);
+    const body2 = (await res2.json()) as { task: { ownerRunId: string; reviewerRunId?: string } };
+    assert.equal(body2.task.ownerRunId, 'seat_host');
+    assert.equal(body2.task.reviewerRunId, 'seat_readonly');
+    const reassignUrl = `${url}/api/rooms/${room.roomId}/studio/tasks/${task.taskId}/reassign`;
+    for (const dirs of [[repoCwd], []]) {
+      const scopeChange = await fetch(reassignUrl, {
+        method: 'POST', headers: { ...humanHdrs, 'content-type': 'application/json' },
+        body: JSON.stringify({ allowWrite: dirs }),
+      });
+      assert.equal(scopeChange.status, 200);
+      const update = await scopeChange.json() as { task: { authScope: { allowWrite: string[]; allowWriteDefault: boolean } } };
+      assert.deepEqual(update.task.authScope.allowWrite, dirs);
+      assert.equal(update.task.authScope.allowWriteDefault, dirs.length > 0);
+    }
+
   } finally {
     await runner.stop();
     await hub.stop();

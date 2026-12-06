@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { restartCodexDesktopToReleaseLocks } from './codex-lock-release.js';
+import { autoReleaseCodexStaticLocks, restartCodexDesktopToReleaseLocks } from './codex-lock-release.js';
 
 test('codex-lock-release: 存在正在运行的 Codex 对话时 fail-closed 拒绝重启，绝不打断干活中的会话', async () => {
   let stopped = false;
@@ -90,4 +90,15 @@ test('codex-lock-release: 全部空闲时精准停进程验证锁清零，并按
   assert.equal(resDelayed.relaunchScheduled, true);
   await new Promise((r) => setTimeout(r, 80));
   assert.equal(delayedLaunched, true, '延迟重开计时器必须成功拉起 Codex 桌面端');
+});
+
+test('自动恢复遇到未能核实的写锁时保留桌面进程', async () => {
+  const result = await autoReleaseCodexStaticLocks({ targetSessionId: 'target' }, {
+    platform: 'win32',
+    inspectLocks: () => ({ totalLockFiles: 2, lockedSessionIds: ['target', 'unverified'] }),
+    confirmLockedThreadsFinished: ids => { assert.deepEqual(ids, ['target', 'unverified']); return false; },
+    stopCodexDesktopProcesses: async () => assert.fail('未核实状态时不得停止进程'),
+  });
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.stoppedPids, []);
 });
