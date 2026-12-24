@@ -1,6 +1,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join, extname, resolve as resolvePath } from 'node:path';
+import { z } from 'zod';
 import { WebSocketServer, WebSocket } from 'ws';
 
 /** 进程启动时锁定的编译时间戳快照（含 hub 与 node-runner），避免 /api/health 实时读盘导致桌面插件永远检测不到新版构建 */
@@ -24,6 +25,21 @@ function computeBootBuildMtime(): number {
   return maxMs;
 }
 const BOOT_BUILD_MTIME = computeBootBuildMtime();
+
+const freshRevision = z.number().int().positive().safe();
+const decisionInput = z.object({
+  action: z.enum(['opinion', 'discuss', 'decide', 'execute', 'dismiss']),
+  expectedVersion: freshRevision, confirmed: z.boolean().optional(),
+  optionId: z.string().trim().min(1).max(12).optional(),
+  customDecisionText: z.string().trim().max(2000).optional(),
+}).strict();
+const interjectionInput = z.object({ expectedRevision: freshRevision, text: z.string().trim().min(1).max(2000) }).strict();
+const dispatchConfirmation = z.object({
+  draftId: z.string().min(1).max(128), expectedDraftDigest: z.string().min(1).max(128),
+  expectedHostTerm: freshRevision, expectedProposalVersion: freshRevision,
+  expectedRevision: freshRevision, confirmed: z.literal(true),
+}).strict();
+
 import {
   CommandRequestSchema,
   type ApprovedCodexTaskScope,
@@ -36,6 +52,10 @@ import {
   type PrimaryRepoVerifyResult,
   type RoomParticipant,
   type RoomPlaybook,
+  type RoomSquadPresetId,
+  type RoomTacticalRoleId,
+  isValidSquadPreset,
+  isValidTacticalRole,
   type RoomRecord,
   type RoomBrainActionReceipt,
   type RoomBrainRequestRecord,
@@ -59,6 +79,8 @@ import { HubDatabase } from './db.js';
 import { AuthService, type AuthConfig, type AuthContext } from './auth.js';
 import { ArtifactStore } from './artifacts.js';
 import {
+  DecisionConflict,
+  InvalidDecision,
   DialogueRoomEngine,
   buildAutoDialoguePrompt,
   buildExecutionDispatchPrompt,
@@ -69,6 +91,7 @@ import {
   parseHumanDispatchIntent,
   parseMasterBrainMention,
   parseMentionRelayIntent,
+  resolveMemberDefaults,
   resolveProviderGroup,
 } from './rooms.js';
 import {
@@ -88,6 +111,7 @@ import { StudioEngine, classifyDshPermissionError } from './studio.js';
 import { parseStudioPlan } from './plan-synthesis.js';
 import { buildHostSummaryPrompt, parseHostSummary, reportedTurnModel } from './discussion-summary.js';
 import { buildRoomWorkflowGraph, buildThreeScenarioWorkflowShowcase } from './workflow-graph.js';
+import { CHATGPT_DEFAULT_EFFORT, CHATGPT_DEFAULT_MODEL, ChatGptRemoteMcpService } from './chatgpt-mcp.js';
 import { CommandHttpError, ToolCore } from './tool-core.js';
 import { WorkBuddyTurns } from './wb-turns.js';
 import { RelayLedger, mapRelayRow, normalizeCodexSessionId, waitsForSandboxRestoration, type RelayRow } from './relay-ledger.js';
@@ -177,6 +201,7 @@ export class HubServer {
   public readonly toolCore: ToolCore;
   public readonly httpServer: Server;
   private readonly workBuddy: WorkBuddyTurns;
+  private readonly chatGptMcp: ChatGptRemoteMcpService;
   private readonly relays: RelayLedger;
   private readonly antigravityReceiptsDir?: string;
   private readonly codexSessionsDir?: string;
@@ -266,6 +291,16 @@ export class HubServer {
         else if (result.room?.status === 'active') void this.driveGroupChatNextSpeaker(roomId);
       });
     this.quotaLedger = new QuotaPoolLedger(this.db);
+    this.chatGptMcp = new ChatGptRemoteMcpService(opts.dataDir, this.db, this.rooms, {
+      onEvents: (evs) => this.broadcastEvents(evs),
+      onTurnRecorded: (roomId, result) => {
+        if (result.readyForHostSummary) {
+          void this.runHostAutoSummary(roomId, result.readyForHostSummary as 'consensus' | 'capped' | 'closed');
+        } else if (result.room?.status === 'active') {
+          void this.driveGroupChatNextSpeaker(roomId);
+        }
+      },
+    });
     this.studio = new StudioEngine(this.db, this.rooms, (evs) => this.broadcastEvents(evs), this.quotaLedger);
     this.brain = new MasterBrainService(this.db, (evs) => this.broadcastEvents(evs), {
       getDynamicConfig: () => {
@@ -1034,6 +1069,7 @@ export class HubServer {
       | 'sessions.list'
       | 'sessions.read'
       | 'sessions.artifact'
+      | 'sessions.image'
       | 'sessions.send'
       | 'sessions.reconcile'
       | 'codex.restartDesktop'
@@ -1275,6 +1311,7 @@ export class HubServer {
     const target = room?.participants.find(p => p.runId === params.targetRunId);
     if (!room || !target?.tool) return { ok: false, statusCode: 404, error: '目标群或成员通道不存在' };
     if (target.tool === 'dsh') return { ok: false, statusCode: 400, error: 'DSH 请在内置工作台接力' };
+    if (target.tool === 'chatgpt') return { ok: false, statusCode: 400, error: 'ChatGPT 聊天模式仅参与讨论与评审，不支持本地代码执行派单' };
     const id = params.dispatchId || randomId('disp', 6);
     const duplicate = this.db.db.prepare('SELECT * FROM room_relay_queue WHERE room_id=? AND idempotency_key=?')
       .get(room.roomId, id) as RelayRow | undefined;
@@ -1492,10 +1529,12 @@ export class HubServer {
     const { relay, target } = claimed;
     this.activeDispatches.add(lock);
     try {
-      if (!target.tool || target.tool === 'workbuddy' || target.tool === 'dsh') {
+      if (!target.tool || target.tool === 'workbuddy' || target.tool === 'dsh' || target.tool === 'chatgpt') {
         this.relays.fail(relay.relayId, target.tool === 'workbuddy'
           ? 'WB 桌面自动唤醒尚待资格验证，请使用原会话取件流程'
-          : '该席位未配置主动投递通道', true);
+          : target.tool === 'chatgpt'
+            ? 'ChatGPT 聊天模式需通过远程 MCP 或讨论室手动回填参与，不支持后台自动推单'
+            : '该席位未配置主动投递通道', true);
         return;
       }
       const prompt = [
@@ -1883,7 +1922,7 @@ export class HubServer {
 
     if (targetTask && mentionsDeliveryOrReview && targetTask.reviewerRunId === mention.participant.runId) {
       const ownerSeat = room.participants.find((p) => p.runId === relay.toRunId);
-      if (ownerSeat && ownerSeat.tool && ownerSeat.tool !== 'dsh' && ownerSeat.tool !== 'workbuddy') {
+      if (ownerSeat && ownerSeat.tool && ownerSeat.tool !== 'dsh' && ownerSeat.tool !== 'workbuddy' && ownerSeat.tool !== 'chatgpt') {
         this.enqueueRoomRelay({
           roomId: relay.roomId,
           groupId: targetTask.groupId,
@@ -1908,6 +1947,7 @@ export class HubServer {
       mention.participant.tool &&
       mention.participant.tool !== 'dsh' &&
       mention.participant.tool !== 'workbuddy' &&
+      mention.participant.tool !== 'chatgpt' &&
       relay.roundDepth < relay.maxDepth
     ) {
       this.enqueueRoomRelay({
@@ -1961,7 +2001,8 @@ export class HubServer {
     causedBy?: string;
     stallIdleSec?: number;
     consecutiveWatchdogs?: number;
-  }): {
+    requestId?: string;
+  }, inTxEvents?: EventRecord[]): {
     request: RoomBrainRequestRecord;
     humanTurn?: import('@cockpit/contracts').RoomTurnRecord;
     brainTurn: import('@cockpit/contracts').RoomTurnRecord;
@@ -1978,7 +2019,8 @@ export class HubServer {
     const turns = this.rooms.getTurns(params.roomId);
     const hasPendingDraft = this.studio.getRoomDrafts(params.roomId).some((d) => d.status === 'pending_review');
     const localNode = process.env.COCKPIT_LOCAL_NODE_ID ?? 'local-win11';
-    const memberSessionTails = room.participants
+    // 决策事务内只读数据库，不扫描本机对话文件。
+    const memberSessionTails = inTxEvents ? [] : room.participants
       .filter(member => member.nodeId === localNode && (member.tool === 'codex' || member.tool === 'antigravity'))
       .map(member => {
         const sessionId = member.sourceSessionId || member.actualSessionId || member.sessionId;
@@ -1989,7 +2031,7 @@ export class HubServer {
       });
 
     const now = Date.now();
-    const requestId = randomId('br', 6);
+    const requestId = params.requestId ?? randomId('br', 6);
     const baseSessionId = `session-cockpit-brain-${params.roomId}`;
     const lastBrainSessionId = turns.findLast(turn => turn.meta?.brainMeta?.status === 'completed')?.meta?.brainMeta?.sessionId;
     const sessionSuffix = lastBrainSessionId?.startsWith(baseSessionId) ? lastBrainSessionId.slice(baseSessionId.length) : undefined;
@@ -2012,16 +2054,16 @@ export class HubServer {
     });
     const fullPrompt = `${anchor}\n${promptBody}`;
     const placeholderText =
-      params.triggerKind === 'human_chat'
+      (params.triggerKind === 'human_chat' || params.triggerKind.startsWith('decision_'))
         ? '🧠 主脑（DSH Flash）正在查看当前房间状态并回复…'
         : params.triggerKind === 'stop_loss_mediate'
           ? '🧠 触发第 2 次退回止损，主脑（DSH Flash）正在自动分析分歧并拟定调解方案…'
           : `🧠 90 秒停滞看门狗已唤醒主脑（DSH Flash）巡检现场（静默约 ${params.stallIdleSec ?? 90} 秒）…`;
 
-    const events: EventRecord[] = [];
-    const out = this.db.transaction(() => {
+    const events: EventRecord[] = inTxEvents ?? [];
+    const write = () => {
       let humanTurn: import('@cockpit/contracts').RoomTurnRecord | undefined;
-      if (params.triggerKind === 'human_chat' && params.userMessage?.trim()) {
+      if ((params.triggerKind === 'human_chat' || params.triggerKind.startsWith('decision_')) && params.userMessage?.trim()) {
         humanTurn = this.rooms.createHumanBrainTurn(
           {
             roomId: params.roomId,
@@ -2091,8 +2133,9 @@ export class HubServer {
         unknown
       >;
       return { request: mapBrainRequestRow(row), humanTurn, brainTurn };
-    });
-    this.broadcastEvents(events);
+    };
+    const out = inTxEvents ? write() : this.db.transaction(write);
+    if (!inTxEvents) this.broadcastEvents(events);
     return out;
   }
 
@@ -2654,6 +2697,30 @@ export class HubServer {
     action: RoomBrainAction
   ): Promise<RoomBrainActionReceipt> {
     const isHumanTriggered = req.triggerKind === 'human_chat';
+    // 卡片只授权本次所选方案。模型不能把提炼、意见或选项文本升级成新的派单/改权/验收授权。
+    if (req.triggerKind === 'decision_summary' && action.type !== 'escalate_human') {
+      return { type: action.type, ok: false, summary: '提炼取舍只允许写卡片', error: 'forbidden' };
+    }
+    if (req.triggerKind === 'decision_execute') {
+      const current = this.rooms.getRoom(room.roomId);
+      const card = current?.decisions?.find(d => d.status === 'decided' && d.brainRequestId === req.requestId);
+      const task = req.taskId ? this.studio.getTask(req.taskId) : undefined;
+      const inScope = current && card && !current.topicPaused && !current.topicWithdrawn &&
+        !['pause_pending', 'paused', 'closed'].includes(current.status) && current.topicStage !== 'delivered' &&
+        (card.proposalVersion === undefined || card.proposalVersion === current.proposalVersion) &&
+        (card.taskId === req.taskId && (!req.taskId || (task && task.roomId === room.roomId &&
+          task.revision === card.taskRevision && task.groupId === current.activeGroupId &&
+          this.studio.getGroup(task.groupId)?.status === 'active' && task.currentStep !== 'done')));
+      const allowed = action.type === 'escalate_human' || (!task && action.type === 'resume_discussion') ||
+        (task && action.type === 'relay_member' && action.taskId === task.taskId &&
+          action.toRunId === task.ownerRunId && !task.blocked && action.kind !== 'mention_review' &&
+          task.activePlanDispatchKey && task.planDispatches?.some(p => p.idempotencyKey === task.activePlanDispatchKey &&
+            !['cancelled', 'completed', 'blocked', 'waiting_dependency'].includes(p.status))) ||
+        (task && action.type === 'resolve_stop_loss' && action.taskId === task.taskId && task.stopLoss?.status === 'internal_paused');
+      if (!inScope || !allowed) {
+        return { type: action.type, ok: false, summary: '已超出当前取舍的授权或任务已变更，请重新核对', error: 'forbidden' };
+      }
+    }
     try {
       switch (action.type) {
         case 'relay_member': {
@@ -2665,7 +2732,7 @@ export class HubServer {
           if (!target) {
             return { type: 'relay_member', ok: false, summary: `未找到目标成员 ${action.toRunId}`, error: '成员不存在' };
           }
-          if (!target.tool || target.tool === 'dsh' || target.tool === 'workbuddy') {
+          if (!target.tool || target.tool === 'dsh' || target.tool === 'workbuddy' || target.tool === 'chatgpt') {
             return {
               type: 'relay_member',
               ok: false,
@@ -2747,7 +2814,7 @@ export class HubServer {
             return { type: 'broadcast_members', ok: true, summary: '已将指引注入全员讨论并唤醒下一位成员发言' };
           }
           const targets = latestRoom.participants.filter(
-            (p) => p.online !== false && p.tool && p.tool !== 'dsh' && p.tool !== 'workbuddy'
+            (p) => p.online !== false && p.tool && p.tool !== 'dsh' && p.tool !== 'workbuddy' && p.tool !== 'chatgpt'
           );
           let sent = 0;
           for (const t of targets) {
@@ -2842,7 +2909,7 @@ export class HubServer {
           let notifiedText = '';
           if (action.action !== 'escalate_human' && action.notifyOwner !== false) {
             const ownerSeat = room.participants.find((p) => p.runId === resolved.ownerRunId);
-            if (ownerSeat && ownerSeat.tool && ownerSeat.tool !== 'dsh' && ownerSeat.tool !== 'workbuddy') {
+            if (ownerSeat && ownerSeat.tool && ownerSeat.tool !== 'dsh' && ownerSeat.tool !== 'workbuddy' && ownerSeat.tool !== 'chatgpt') {
               const ownerRelay = this.enqueueRoomRelay({
                 roomId: room.roomId,
                 groupId: resolved.groupId,
@@ -2865,13 +2932,50 @@ export class HubServer {
               if (ownerRelay.ok) notifiedText = `，并已唤醒 ${ownerSeat.roleLabel} 立即返工`;
             }
           }
+          if (action.action === 'escalate_human') {
+            this.rooms.upsertDecisionCard({
+              roomId: room.roomId,
+              taskId: resolved.taskId,
+              source: 'stop_loss',
+              title: `任务卡「${resolved.title}」验收标准/返工取舍`,
+              summary: redactText(
+                action.escalationReason || `任务卡 ${resolved.taskId} 多次退回，需你拍板最终验收口径或改派方案`
+              ),
+              options: [
+                {
+                  id: 'A',
+                  label: '按当前交付物放宽口径直接通过',
+                  summary: '认可当前交付物并解除止损进入整合',
+                  pros: '最快推进，不再耗费返工轮次',
+                  cons: '部分评审细节延后处理',
+                },
+                {
+                  id: 'B',
+                  label: '坚持原验收标准继续返工修正',
+                  summary: '按最新评审意见再做一轮定向修改并复核',
+                  pros: '严格守住质量底线',
+                  cons: '需要额外一轮执行与验收耗时',
+                  recommended: true,
+                },
+                {
+                  id: 'C',
+                  label: '改派其他在线成员接手或更换验收人',
+                  summary: '由主脑联动改派负责人/独立验收人并同步写目录',
+                  pros: '打破当前僵局或绕开离线席位',
+                  cons: '存在少量上下文交接成本',
+                },
+              ],
+              createdBy: '🧠 主脑 · DSH Flash',
+              sourceRequestId: req.requestId,
+            });
+          }
           return {
             type: 'resolve_stop_loss',
             ok: true,
             targetId: resolved.taskId,
             summary:
               action.action === 'escalate_human'
-                ? `已将任务卡 ${resolved.taskId} 升级人类拍板`
+                ? `已将任务卡 ${resolved.taskId} 升级至「待你取舍」板块等待拍板`
                 : `已解除任务卡 ${resolved.taskId} 止损并恢复执行${notifiedText}`,
           };
         }
@@ -3115,18 +3219,29 @@ export class HubServer {
         }
 
         case 'escalate_human': {
-          const ev = this.db.appendEvent({
+          const { decision } = this.rooms.upsertDecisionCard({
             roomId: room.roomId,
-            kind: 'system.notice',
-            body: {
-              notice: `🧠 主脑提请操作者拍板：${redactText(action.reason || '存在关键取舍待确认')}`,
-              options: Array.isArray(action.options) ? action.options : undefined,
-            },
-            causedBy: req.requestId,
-            ts: Date.now(),
+            taskId: action.taskId,
+            source: 'dsh_brain',
+            doorType: action.doorType,
+            irreversibleNote: action.irreversibleNote,
+            title: action.title,
+            summary: action.reason || '存在关键取舍待确认',
+            options: action.options,
+            recommendedOptionId: action.recommendedOptionId,
+            recommendationReason: action.recommendationReason,
+            netOutcome: action.netOutcome,
+            createdBy: '🧠 主脑 · DSH Flash',
+            sourceRequestId: req.requestId,
           });
-          this.broadcastEvents([ev]);
-          return { type: 'escalate_human', ok: true, summary: `已提请人类拍板：${redactText(action.reason || '').slice(0, 80)}` };
+          const doorTag =
+            decision.doorType === 'one_way' ? '🔴 单向门·不可逆' : decision.doorType === 'two_way' ? '🟢 双向门·可回滚' : '';
+          return {
+            type: 'escalate_human',
+            ok: true,
+            targetId: decision.decisionId,
+            summary: `已写入「待你取舍」板块${doorTag ? ` [${doorTag}]` : ''}：${decision.title}（${decision.options.length} 个选项）`,
+          };
         }
 
         default:
@@ -3342,6 +3457,23 @@ export class HubServer {
           break;
         }
 
+        // ChatGPT 聊天模式（GPT-6.2 · Extra High · 不计 Codex/Work 共享额度）：无本地 CLI 推送口，等待远程 MCP 回帖或工作台一键回填
+        if (speaker.tool === 'chatgpt') {
+          const ev = this.db.appendEvent({
+            roomId,
+            kind: 'system.notice',
+            body: {
+              notice: `轮到 ChatGPT 聊天成员「${speaker.roleLabel}」(${speaker.model || CHATGPT_DEFAULT_MODEL} · ${speaker.reasoningEffort || CHATGPT_DEFAULT_EFFORT}) 发言：点击横幅「复制本轮提示词」贴给 ChatGPT（确认选用 GPT-6.2 · Extra High），再点「回填回复并继续」自动推进下一棒`,
+              chatgptManualPickup: true,
+              expectedModel: speaker.model || CHATGPT_DEFAULT_MODEL,
+              expectedReasoningEffort: speaker.reasoningEffort || CHATGPT_DEFAULT_EFFORT,
+            },
+            ts: Date.now(),
+          });
+          this.broadcastEvents([ev]);
+          break;
+        }
+
         const peerLabels = room.participants
           .filter((p) => p.runId !== speaker.runId)
           .map((p) => p.roleLabel)
@@ -3401,6 +3533,7 @@ export class HubServer {
                 preferredModel: speaker.model,
                 preferredEffort: speaker.reasoningEffort,
                 allowFallback: speaker.allowFallback !== false,
+                readOnlyMode: !resolveMemberDefaults(speaker).allowWriteDefault,
                 roomId,
                 speakerLabel: speaker.roleLabel,
               },
@@ -3629,7 +3762,7 @@ export class HubServer {
       } catch { /* a newer watermark already won, or the pending transaction rolled back */ }
       return;
     }
-    if (!host?.tool || !this.connectedNodes.has(host.nodeId)) {
+    if (!host?.tool || host.tool === 'chatgpt' || !this.connectedNodes.has(host.nodeId)) {
       markPending();
       return;
     }
@@ -3681,6 +3814,13 @@ export class HubServer {
       // 健康探针（返回启动时锁定的构建时间戳快照，供桌面插件准确检测版本过期并平滑热更新）
       if (method === 'GET' && url.pathname === '/api/health') {
         return this.sendJson(res, 200, { ok: true, service: 'solo-cockpit-hub', buildMtime: BOOT_BUILD_MTIME, time: Date.now() });
+      }
+
+      // 受限远程 Streamable HTTP MCP 端点（专供 ChatGPT 聊天模式读写讨论室，路径令牌常数时间校验，严禁暴露审批/写文件/命令执行）
+      const chatGptMcpMatch = url.pathname.match(/^\/mcp\/chatgpt\/([a-f0-9]{32,96})\/?$/i);
+      if (chatGptMcpMatch) {
+        await this.chatGptMcp.handleHttp(req, res, chatGptMcpMatch[1]!);
+        return;
       }
 
       // 仅供本机受信任桌面插件在检测到新版构建时触发优雅停机重启
@@ -3886,6 +4026,65 @@ export class HubServer {
         }
       }
 
+      if (method === 'GET' && url.pathname === '/api/sessions/image') {
+        const actor = this.auth.verifyHumanRequest(req, false);
+        if (!actor) return this.sendJson(res, 401, { error: '未认证，无法预览本地图片' });
+        const rawPath = (url.searchParams.get('path') ?? '').trim();
+        const nodeId = (url.searchParams.get('nodeId') ?? 'local-win11').trim() || 'local-win11';
+        const cwd = (url.searchParams.get('cwd') ?? '').trim() || undefined;
+        const download = url.searchParams.get('download') === '1';
+        if (!rawPath) return this.sendJson(res, 400, { error: '缺少 path 参数' });
+        const strippedForExt = rawPath.replace(/^[<"']+|[>"']+$/g, '').split(/[?#]/)[0] ?? '';
+        if (!/\.(png|jpe?g|webp|gif|bmp|ico|avif|svg)$/i.test(strippedForExt)) {
+          return this.sendJson(res, 400, { error: '仅允许预览常见图片格式（png/jpg/webp/gif/bmp/ico/avif/svg）' });
+        }
+        try {
+          const img = (await this.callNodeRpc(
+            nodeId,
+            'sessions.image',
+            { filePath: rawPath, cwd },
+            15_000
+          )) as {
+            ok: boolean;
+            statusCode?: number;
+            error?: string;
+            name?: string;
+            mime?: string;
+            sizeBytes?: number;
+            mtimeMs?: number;
+            base64?: string;
+          };
+          if (!img || !img.ok || !img.base64 || !img.mime) {
+            return this.sendJson(res, img?.statusCode ?? 404, { error: img?.error ?? '图片不存在或不可读' });
+          }
+          const etag = `"img-${Math.floor(img.mtimeMs ?? 0)}-${img.sizeBytes ?? 0}"`;
+          if (!download && req.headers['if-none-match'] === etag) {
+            res.writeHead(304, { ETag: etag, 'Cache-Control': 'private, max-age=60' });
+            res.end();
+            return;
+          }
+          const buf = Buffer.from(img.base64, 'base64');
+          const headers: Record<string, string | number> = {
+            'Content-Type': img.mime,
+            'Content-Length': buf.length,
+            'X-Content-Type-Options': 'nosniff',
+            'Cache-Control': 'private, max-age=60',
+            ETag: etag,
+          };
+          if (img.mime === 'image/svg+xml') {
+            headers['Content-Security-Policy'] = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
+          }
+          if (download && img.name) {
+            headers['Content-Disposition'] = `attachment; filename*=UTF-8''${encodeURIComponent(img.name)}`;
+          }
+          res.writeHead(200, headers);
+          res.end(buf);
+          return;
+        } catch (err) {
+          return this.sendJson(res, 502, { error: err instanceof Error ? err.message : '读取节点图片失败' });
+        }
+      }
+
       if (method === 'POST' && url.pathname === '/api/sessions/send') {
         const actor = this.auth.verifyHumanRequest(req, true) ?? this.auth.verifyMcpBearer(req);
         if (!actor) return this.sendJson(res, 401, { error: '未认证' });
@@ -4014,6 +4213,21 @@ export class HubServer {
         }
       }
 
+      // 6a-2. ChatGPT 聊天模式远程 MCP 端点查询与令牌轮换（仅限已登录人类操作者）
+      if (url.pathname === '/api/settings/chatgpt-mcp') {
+        if (method === 'GET') {
+          const actor = this.auth.verifyHumanRequest(req, false);
+          if (!actor) return this.sendJson(res, 401, { error: '未认证' });
+          return this.sendJson(res, 200, this.chatGptMcp.getPublicConfig(`http://127.0.0.1:${this.port}`));
+        }
+        if (method === 'POST') {
+          const actor = this.auth.verifyHumanRequest(req, true);
+          if (!actor) return this.sendJson(res, 401, { error: '需要人类会话与 CSRF' });
+          this.chatGptMcp.rotateSecret();
+          return this.sendJson(res, 200, this.chatGptMcp.getPublicConfig(`http://127.0.0.1:${this.port}`));
+        }
+      }
+
       // 6a. 快捷设置查询与更新（模型 API Key 脱敏保存 + 本机项目文件夹 + Hermes 状态）
       if (url.pathname === '/api/settings') {
         if (method === 'GET') {
@@ -4087,7 +4301,7 @@ export class HubServer {
             if (allMention) {
               if (roomBefore.status === 'executing') {
                 const targets = roomBefore.participants.filter(
-                  (p) => p.online !== false && p.tool && p.tool !== 'dsh' && p.tool !== 'workbuddy'
+                  (p) => p.online !== false && p.tool && p.tool !== 'dsh' && p.tool !== 'workbuddy' && p.tool !== 'chatgpt'
                 );
                 if (targets.length === 0) {
                   return this.sendJson(res, 409, { error: '当前没有可主动投递的在线工兵席位' });
@@ -4180,7 +4394,8 @@ export class HubServer {
                 memberMention &&
                 memberMention.participant.tool &&
                 memberMention.participant.tool !== 'dsh' &&
-                memberMention.participant.tool !== 'workbuddy'
+                memberMention.participant.tool !== 'workbuddy' &&
+                memberMention.participant.tool !== 'chatgpt'
               ) {
                 const relayed = this.enqueueRoomRelay({
                   roomId: roomBefore.roomId,
@@ -4289,13 +4504,16 @@ export class HubServer {
         const body = await this.readJsonBody(req);
         const topic = redactText(String(body.topic ?? '').trim());
         const question = redactText(String(body.question ?? topic).trim());
-        const maxRounds = Math.min(20, Math.max(1, Number(body.maxRounds ?? 3) || 3));
+        const maxRounds = Math.min(20, Math.max(1, Number(body.maxRounds ?? 10) || 10));
         const playbook = (String(body.playbook ?? 'roundtable') as RoomPlaybook) || 'roundtable';
         const sourceRoomId = body.sourceRoomId ? String(body.sourceRoomId).trim() : undefined;
         const sourceRoom = sourceRoomId ? this.rooms.getRoom(sourceRoomId) : undefined;
         if (sourceRoomId && !sourceRoom) {
           return this.sendJson(res, 404, { error: `来源讨论组不存在: ${sourceRoomId}` });
         }
+        const squadPreset: RoomSquadPresetId | undefined = isValidSquadPreset(body.squadPreset)
+          ? body.squadPreset
+          : sourceRoom?.squadPreset;
         let rawMembers = Array.isArray(body.members) ? (body.members as Array<Record<string, unknown>>) : [];
         if (rawMembers.length === 0 && sourceRoom) {
           rawMembers = sourceRoom.participants.map((p) => ({
@@ -4308,6 +4526,8 @@ export class HubServer {
             reasoningEffort: p.reasoningEffort,
             allowFallback: p.allowFallback,
             roleLabel: p.roleLabel,
+            tacticalRole: p.tacticalRole,
+            roleBrief: p.roleBrief,
           }));
         }
         if (!topic || rawMembers.length < 2 || rawMembers.length > 6) {
@@ -4329,8 +4549,10 @@ export class HubServer {
 
         const toolToProfile: Record<string, string> = {
           codex: 'codex-app-server',
+          chatgpt: 'chatgpt-web-mcp',
           antigravity: 'antigravity-acp',
           workbuddy: 'workbuddy-headless',
+          grok: 'grok-build-acp',
           claude: 'claude-headless',
           opencode: 'opencode-acp',
           dsh: 'dsh-deepseek-flash',
@@ -4342,9 +4564,19 @@ export class HubServer {
           const sessionId = m.sessionId ? String(m.sessionId).trim() : undefined;
           const cwd = m.cwd ? String(m.cwd).trim() : undefined;
           const sessionTitle = m.sessionTitle ? String(m.sessionTitle).trim() : undefined;
-          const model = m.model ? String(m.model).trim() : undefined;
-          const reasoningEffort = m.reasoningEffort ? String(m.reasoningEffort).trim() : undefined;
+          const model = m.model ? String(m.model).trim() : tool === 'chatgpt' ? CHATGPT_DEFAULT_MODEL : undefined;
+          const reasoningEffort = m.reasoningEffort
+            ? String(m.reasoningEffort).trim()
+            : tool === 'chatgpt'
+              ? CHATGPT_DEFAULT_EFFORT
+              : undefined;
           const allowFallback = m.allowFallback === undefined ? roomAllowFallback : Boolean(m.allowFallback);
+          const tacticalRole: RoomTacticalRoleId | undefined = isValidTacticalRole(m.tacticalRole)
+            ? m.tacticalRole
+            : tool === 'grok'
+              ? 'red_team'
+              : undefined;
+          const roleBrief = m.roleBrief ? redactText(String(m.roleBrief).trim()).slice(0, 140) : undefined;
           const roleLabel = redactText(
             String(m.roleLabel ?? '').trim() ||
               (sessionTitle ? `${sessionTitle.slice(0, 18)} (${tool.toUpperCase()})` : `${tool.toUpperCase()} 成员 ${idx + 1}`)
@@ -4355,6 +4587,8 @@ export class HubServer {
             nodeId,
             profileId: toolToProfile[tool] ?? tool,
             roleLabel,
+            tacticalRole,
+            roleBrief,
             tool,
             sessionId,
             sourceSessionId: sessionId,
@@ -4375,6 +4609,7 @@ export class HubServer {
             topic,
             question,
             playbook,
+            squadPreset,
             participants,
             maxRounds,
             unsealed: true,
@@ -4503,6 +4738,101 @@ export class HubServer {
         return this.sendJson(res, out.ok ? 200 : 409, out);
       }
 
+      // 独立「待你取舍 / 拍板」板块：一键请 DSH 总结当前所有分歧与取舍项
+      const roomDecisionsSummarizeMatch = url.pathname.match(/^\/api\/rooms\/([^/]+)\/decisions\/summarize$/);
+      if (method === 'POST' && roomDecisionsSummarizeMatch) {
+        const actor = this.auth.verifyHumanRequest(req, true);
+        if (!actor) return this.sendJson(res, 403, { error: '仅人工操作者可召唤 DSH 总结取舍项' });
+        const rid = decodeURIComponent(roomDecisionsSummarizeMatch[1]!);
+        const roomObj = this.rooms.getRoom(rid);
+        if (!roomObj) return this.sendJson(res, 404, { error: '讨论组不存在' });
+        const body = await this.readJsonBody(req);
+        const focusHint = body.focus ? `（操作者重点关注：${redactText(String(body.focus).trim()).slice(0, 120)}）` : '';
+        const enq = this.enqueueRoomBrainRequest({
+          roomId: rid,
+          triggerKind: 'decision_summary',
+          userMessage: `只允许提炼卡片。先给一句话结论，按 A/B 逐项说明成本和可逆性（reversibility）。请按 BLUF 结论先行规范梳理本讨论组当前所有需要我取舍或拍板的分歧、路线选择、验收或卡点问题${focusHint}：每个待取舍点须先判别单向门（one_way，不可逆高后果，附 irreversibleNote）还是双向门（two_way，可回滚低代价），用大白话(ELI10)说清背景，为每个选项写明方案说明、核心收益、代价风险、代价档位(effort)、完整度(completeness)与群内支持方(supporters)，给明推荐项与一句话净结果(netOutcome)，并务必通过 \`escalate_human\` 动作写入独立的「待你取舍」板块让我直接点选。`,
+          actorId: actor.actorId,
+          causedBy: 'human:summarize_decisions',
+        });
+        return this.sendJson(res, 200, { ok: true, request: enq.request });
+      }
+
+      // 独立 V2 路径使新版手机和桌面在旧 Hub 上安全失败。旧路径同样要求显式动作与版本。
+      const roomDecisionDecideMatch = url.pathname.match(/^\/api\/rooms\/([^/]+)\/decisions\/([^/]+)\/(?:decide|respond-v2)$/);
+      if (method === 'POST' && roomDecisionDecideMatch) {
+        const actor = this.auth.verifyHumanRequest(req, true);
+        if (!actor) return this.sendJson(res, 403, { error: '仅人工操作者可拍板取舍' });
+        const roomId = decodeURIComponent(roomDecisionDecideMatch[1]!);
+        const decisionId = decodeURIComponent(roomDecisionDecideMatch[2]!);
+        const parsed = decisionInput.safeParse(await this.readJsonBody(req));
+        if (!parsed.success) return this.sendJson(res, 400, { error: '请明确动作和卡片版本，不接受隐式执行' });
+        const input = parsed.data;
+        if ((input.action === 'discuss' || input.action === 'dismiss') && (input.optionId || input.customDecisionText)) {
+          return this.sendJson(res, 400, { error: '讨论或关闭不能同时指定选择' });
+        }
+        const events: EventRecord[] = [];
+        const out = this.db.transaction(() => {
+          const brainRequestId = input.action === 'execute' ? randomId('br', 6) : undefined;
+          const decision = this.rooms.resolveDecisionCardInTx({
+            ...input, roomId, decisionId, decidedBy: actor.actorId, brainRequestId,
+          }, events);
+          let brainRequest: RoomBrainRequestRecord | undefined;
+          const causedBy = 'decision:' + decisionId + ':v' + input.expectedVersion;
+          if (input.action === 'execute') {
+            const choice = decision.options.find(o => o.id === decision.chosenOptionId)!;
+            const userMessage = [
+              '【已确认执行】' + decision.title + ' · V' + input.expectedVersion,
+              '选定方案 ' + decision.chosenLabel + (choice.summary ? '（' + choice.summary + '）' : ''),
+              decision.customDecisionText ? '补充要求 ' + decision.customDecisionText : '',
+              '限当前选项与已授权任务范围。禁止审批、扩权、派新单、外发或代替验收，需另行授权时明确报告。',
+            ].filter(Boolean).join('\n');
+            brainRequest = this.enqueueRoomBrainRequest({
+              roomId, requestId: brainRequestId, triggerKind: 'decision_execute', taskId: decision.taskId,
+              userMessage, actorId: actor.actorId, causedBy,
+            }, events).request;
+          } else if (input.action === 'discuss') {
+            // 直接恢复原讨论轮转，绝不经过自由文本派单/主脑执行路径。
+            const result = this.rooms.applyRoomActionInTx({
+              roomId, action: 'intervene', actorId: actor.actorId, actorLabel: '你（操作者）', causedBy,
+              text: '仅继续辩论，暂不执行。请双方围绕「' + decision.title + '」各给出成本、可逆性和一个反例，保留分歧。',
+            });
+            events.push(...result.events);
+          }
+          return { decision, brainRequest, room: this.rooms.getRoom(roomId)! };
+        });
+        this.broadcastEvents(events);
+        if (input.action === 'discuss' && out.room.status === 'active' && out.room.participants.some(p => p.tool)) {
+          void this.driveGroupChatNextSpeaker(roomId);
+        }
+        const brainRequest = out.brainRequest ? { requestId: out.brainRequest.requestId, status: out.brainRequest.status } : undefined;
+        return this.sendJson(res, 200, { ok: true, decision: out.decision, brainRequest });
+      }
+
+      // 不通过 /commands 识别 @成员、@全员、派单动词或主脑指令。
+      const interjectionMatch = url.pathname.match(/^\/api\/rooms\/([^/]+)\/interjections$/);
+      if (method === 'POST' && interjectionMatch) {
+        const actor = this.auth.verifyHumanRequest(req, true);
+        if (!actor) return this.sendJson(res, 403, { error: '仅人工操作者可插话' });
+        const roomId = decodeURIComponent(interjectionMatch[1]!);
+        const parsed = interjectionInput.safeParse(await this.readJsonBody(req));
+        if (!parsed.success) return this.sendJson(res, 400, { error: '缺少房间版本或插话内容' });
+        const result = this.db.transaction(() => {
+          const current = this.rooms.getRoom(roomId);
+          if (!current || parsed.data.expectedRevision !== current.revision || current.topicWithdrawn || current.topicPaused ||
+              current.topicStage === 'delivered' || !['active', 'executing'].includes(current.status)) {
+            throw new DecisionConflict('讨论组状态已变，请刷新后重试');
+          }
+          return this.rooms.applyRoomActionInTx({
+            roomId, action: 'intervene', actorId: actor.actorId, actorLabel: '你（操作者）',
+            text: '【插话，仅讨论，不授权执行】' + parsed.data.text, causedBy: 'interjection:v' + current.revision,
+          });
+        });
+        this.broadcastEvents(result.events);
+        const turn = result.events.find(e => e.kind === 'room.turn')?.body.turn as { turnId?: string } | undefined;
+        return this.sendJson(res, 200, { ok: true, revision: result.room.revision, turnId: turn?.turnId });
+      }
+
       if (method === 'DELETE' && roomGetMatch) {
         const actor = this.auth.verifyHumanRequest(req, true);
         if (!actor) return this.sendJson(res, 401, { error: '仅人工操作者可删除讨论组' });
@@ -4612,7 +4942,12 @@ export class HubServer {
             sourceSessionId: sessionId,
             cwd: m.cwd ? String(m.cwd) : undefined,
             sessionTitle: m.sessionTitle ? String(m.sessionTitle) : undefined,
-            model: m.model ? String(m.model) : undefined,
+            model: m.model ? String(m.model) : tool === 'chatgpt' ? CHATGPT_DEFAULT_MODEL : undefined,
+            reasoningEffort: m.reasoningEffort
+              ? String(m.reasoningEffort)
+              : tool === 'chatgpt'
+                ? CHATGPT_DEFAULT_EFFORT
+                : undefined,
             allowFallback: m.allowFallback === undefined ? true : Boolean(m.allowFallback),
           },
           causedBy: actor.actorId,
@@ -5342,14 +5677,32 @@ export class HubServer {
         const rid = decodeURIComponent(studioTaskReviewMatch[1]!);
         const tid = decodeURIComponent(studioTaskReviewMatch[2]!);
         const body = await this.readJsonBody(req);
-        const enforceApprovedRole = actor.actorKind !== 'human' || Boolean(body.enforceApprovedRole);
+        if (!body || !Number.isSafeInteger(body.handoffRev) || Number(body.handoffRev) < 1 ||
+            (body.verdict !== 'approved' && body.verdict !== 'rejected')) {
+          return this.sendJson(res, 400, { error: '验收必须明确提交交付版本和通过或退回的结论' });
+        }
+        const task = this.studio.getTask(tid);
+        if (!task || task.roomId !== rid) return this.sendJson(res, 404, { error: '任务卡不存在' });
+        if (task.handoffRev !== body.handoffRev) {
+          return this.sendJson(res, 409, { error: '评审版本不匹配，请刷新后核对当前交付' });
+        }
+        if (body.expectedTaskRevision !== undefined && typeof body.expectedTaskRevision !== 'number') {
+          return this.sendJson(res, 400, { error: '任务版本必须是数字' });
+        }
+        if (!this.studio.canReviewTaskRevision(task, body.verdict, body.expectedTaskRevision)) {
+          return this.sendJson(res, 409, { error: '交付已更新或已有验收结论，请刷新核对' });
+        }
+        if (body.reviewerRunId === task.ownerRunId) return this.sendJson(res, 403, { error: '禁止自审' });
+        const human = actor.actorKind === 'human';
+        const enforceApprovedRole = !human || Boolean(body.enforceApprovedRole);
         const out = this.studio.reviewTask({
           roomId: rid,
           taskId: tid,
-          handoffRev: Number(body.handoffRev ?? 1),
-          reviewerRunId: String(body.reviewerRunId ?? actor.actorId),
-          reviewerLabel: String(body.reviewerLabel ?? (actor.actorKind === 'human' ? '你（操作者）' : actor.actorId)),
-          verdict: body.verdict === 'rejected' ? 'rejected' : 'approved',
+          handoffRev: Number(body.handoffRev),
+          expectedTaskRevision: typeof body.expectedTaskRevision === 'number' ? body.expectedTaskRevision : undefined,
+          reviewerRunId: human ? actor.actorId : String(body.reviewerRunId ?? actor.actorId),
+          reviewerLabel: human ? '你（操作者）' : String(body.reviewerLabel ?? actor.actorId),
+          verdict: body.verdict,
           reproSteps: body.reproSteps ? String(body.reproSteps) : undefined,
           comment: body.comment ? String(body.comment) : undefined,
           enforceApprovedRole,
@@ -5407,10 +5760,23 @@ export class HubServer {
                 escalationCategory: 'acceptance_criteria',
                 escalationReason: `主脑已自动调解 1 次，但 V${out.review.handoffRev} 第 ${out.task.rejectCount} 次复核仍被退回：${out.review.reproSteps || '请拍板最终验收标准'}`,
               });
+              this.rooms.upsertDecisionCard({
+                roomId: rid,
+                taskId: out.task.taskId,
+                source: 'stop_loss',
+                title: `任务卡「${out.task.title}」多次退回待拍板`,
+                summary: `主脑已调解 1 次，但 V${out.review.handoffRev} 第 ${out.task.rejectCount} 次复核仍被退回：${out.review.reproSteps || '请拍板最终验收口径'}`,
+                options: [
+                  { id: 'A', label: '放宽口径认可当前交付物并推进整合', pros: '最快结案', cons: '部分复核项延后' },
+                  { id: 'B', label: '坚持当前验收标准并指明必改项再返工', pros: '质量闭环', cons: '增加一轮返工耗时', recommended: true },
+                  { id: 'C', label: '改派其他成员接手或更换独立验收人', pros: '打破僵局', cons: '需交接上下文' },
+                ],
+                createdBy: '🧠 主脑 · DSH Flash',
+              });
             }
           } else {
             const ownerSeat = this.rooms.getRoom(rid)?.participants.find((p) => p.runId === out.task.ownerRunId);
-            if (ownerSeat && ownerSeat.tool && ownerSeat.tool !== 'dsh' && ownerSeat.tool !== 'workbuddy') {
+            if (ownerSeat && ownerSeat.tool && ownerSeat.tool !== 'dsh' && ownerSeat.tool !== 'workbuddy' && ownerSeat.tool !== 'chatgpt') {
               const reworkRes = this.enqueueRoomRelay({
                 roomId: rid,
                 groupId: out.task.groupId,
@@ -5565,22 +5931,45 @@ export class HubServer {
       }
 
       // 10c-6. 人类一键「下发计划」（同事务原子审批/切执行态/入队，零网络 I/O；提交后再异步启动独立后台调度）
-      const studioDispatchPlanMatch = url.pathname.match(/^\/api\/rooms\/([^/]+)\/studio\/dispatch-plan$/);
+      const candidatesMatch = url.pathname.match(/^\/api\/rooms\/([^/]+)\/studio\/dispatch-candidates$/);
+      if (method === 'GET' && candidatesMatch) {
+        if (!this.auth.verifyHumanRequest(req, false)) return this.sendJson(res, 403, { error: '仅人工操作者可查看待派草案' });
+        const room = this.rooms.getRoom(decodeURIComponent(candidatesMatch[1]!));
+        if (!room) return this.sendJson(res, 404, { error: '讨论组不存在' });
+        const { roomId, hostTerm, proposalVersion, revision } = room;
+        const drafts = this.dispatchCandidates(room).map(d => ({
+          draftId: d.draftId, draftDigest: d.draftDigest, title: d.title, hostTerm, proposalVersion,
+          tasks: d.tasks.map(({ title, deliverable, ownerLabel, reviewerLabel, acceptanceCriteria }) =>
+            ({ title, deliverable, ownerLabel, reviewerLabel, acceptanceCriteria })),
+        }));
+        return this.sendJson(res, 200, { roomId, revision, hostTerm, proposalVersion, drafts });
+      }
+
+      const studioDispatchPlanMatch = url.pathname.match(/^\/api\/rooms\/([^/]+)\/studio\/(dispatch-plan|confirm-dispatch)$/);
       if (method === 'POST' && studioDispatchPlanMatch) {
-        const actor = this.resolveWriteActor(req);
+        const strictConfirmation = studioDispatchPlanMatch[2] === 'confirm-dispatch';
+        const actor = strictConfirmation ? this.auth.verifyHumanRequest(req, true) : this.resolveWriteActor(req);
         if (!actor || actor.actorKind !== 'human') {
           return this.sendJson(res, 403, { error: '一键派发计划仅限人类操作者核对分工后点击触发' });
         }
         const rid = decodeURIComponent(studioDispatchPlanMatch[1]!);
         const body = await this.readJsonBody(req);
+        if (strictConfirmation && !dispatchConfirmation.safeParse(body).success) {
+          return this.sendJson(res, 400, { error: '仅接受本人确认的指定草案、摘要、主持任期及提案和房间版本' });
+        }
         if (body.allowLocalCommands !== undefined && typeof body.allowLocalCommands !== 'boolean') return this.sendJson(res, 400, { error: '本地命令确认必须是布尔值' });
-        const allowLocalCommands = body.allowLocalCommands;
+        const allowLocalCommands = strictConfirmation ? false : body.allowLocalCommands;
         if (body.taskOverrides !== undefined && (!Array.isArray(body.taskOverrides) || body.taskOverrides.some(o => !o || typeof o !== 'object' || typeof o.draftTaskKey !== 'string' || (o.ownerRunId !== undefined && typeof o.ownerRunId !== 'string')))) return this.sendJson(res, 400, { error: '改派参数不合规' });
         const onlineNodeIds = new Set(this.connectedNodes.keys());
         const events: EventRecord[] = [];
         const txResult = this.db.transaction(() => {
           const room = this.rooms.getRoom(rid);
           if (!room) return { ok: false as const, statusCode: 404, error: '讨论组不存在' };
+          if (strictConfirmation && (room.revision !== body.expectedRevision || room.hostTerm !== body.expectedHostTerm ||
+              room.proposalVersion !== body.expectedProposalVersion || !this.dispatchCandidates(room).some(d =>
+                d.draftId === body.draftId && d.draftDigest === body.expectedDraftDigest))) {
+            throw new DecisionConflict('草案或讨论组状态已变，或需在电脑单独核对权限，请重新查看');
+          }
           let groupId = body.groupId ? String(body.groupId) : undefined;
           let approvedDraftId: string | undefined;
 
@@ -5610,6 +5999,7 @@ export class HubServer {
                 if (!draftOut.ok || !draftOut.group) {
                   return { ok: false as const, statusCode: 409, error: draftOut.reason ?? '批准分工草案失败' };
                 }
+                if (strictConfirmation && draftOut.duplicate) throw new DecisionConflict('该草案已处理，请回读原派发记录');
                 groupId = draftOut.group.groupId;
                 approvedDraftId = targetDraftId;
               } else {
@@ -6754,6 +7144,8 @@ export class HubServer {
 
       this.sendJson(res, 404, { error: `未找到路径: ${url.pathname}` });
     } catch (err) {
+      if (err instanceof InvalidDecision) return this.sendJson(res, 400, { error: err.message });
+      if (err instanceof DecisionConflict) return this.sendJson(res, 409, { error: err.message });
       if (err instanceof CommandHttpError) {
         return this.sendJson(res, err.statusCode, { error: err.message });
       }
@@ -6762,6 +7154,23 @@ export class HubServer {
         ((req.url ?? '').includes('/studio') || (req.url ?? '').includes('/transfers')) && err instanceof Error;
       this.sendJson(res, isStudioValidation ? 400 : 500, { error: redactText(message) });
     }
+  }
+
+  /** 仅读取已存在的待审草案。读卡和确认时执行同一组筛选，避免自动建单或套用历史已审草案。 */
+  private dispatchCandidates(room: RoomRecord) {
+    const all = this.studio.getRoomDrafts(room.roomId);
+    if (isRoomDiscussionFrozen(room) || ['closed', 'paused', 'pause_pending'].includes(room.status)) return [];
+    return all.filter(d => d.status === 'pending_review' && !d.blockedReason && d.tasks.length > 0 &&
+      d.hostTerm === room.hostTerm && d.proposalVersion === room.proposalVersion &&
+      !all.some(old => old.status === 'approved' && old.draftDigest === d.draftDigest) &&
+      d.tasks.every(t => {
+        const owner = room.participants.find(p => p.runId === t.ownerRunId);
+        const reviewer = room.participants.find(p => p.runId === t.reviewerRunId);
+        const ownerSid = owner?.sourceSessionId || owner?.actualSessionId || owner?.sessionId;
+        const reviewerSid = reviewer?.sourceSessionId || reviewer?.actualSessionId || reviewer?.sessionId;
+        return owner && reviewer && owner.runId !== reviewer.runId && (!ownerSid || ownerSid !== reviewerSid) &&
+          !t.authScope?.allowCmdDefault && !t.authScope?.allowCmd?.length;
+      }));
   }
 
   private resolveReadActor(req: IncomingMessage): AuthContext | null {

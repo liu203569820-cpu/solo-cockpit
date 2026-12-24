@@ -8,8 +8,18 @@
     },
     {
       "path": ".gitignore",
-      "bytes": 298,
-      "sha256": "28400906ab07cdc0635d8bef61bd501869a4149dbde806d302dea52bc2d43f13"
+      "bytes": 322,
+      "sha256": "a97d703f2972afe999307985fe5bfc4818ab8474cd2a41ba6d87c6e6afc0d21d"
+    },
+    {
+      "path": "LICENSE",
+      "bytes": 11358,
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    },
+    {
+      "path": "README.md",
+      "bytes": 8670,
+      "sha256": "42a40103ed4c0e3dd6a13d1e9fdb31f749fae13ac36968224193476b81088227"
     },
     {
       "path": "agent-room-pack/mcp-snippets/antigravity-mcp_config.snippet.json",
@@ -77,19 +87,14 @@
       "sha256": "e4125161d4acdd88292b827e6d6f90c4347e9439af0897720fb1be02ffd7b850"
     },
     {
-      "path": "docs/discussion-demo.png",
-      "bytes": 99229,
-      "sha256": "318b5dbec36bf70915f61942b7a55dc11cc9176510f1c66149654a19f4600092"
-    },
-    {
       "path": "docs/PROVENANCE.md",
-      "bytes": 5594,
-      "sha256": "5f977e54aaa95488656ce0a0fba49ccf0a7fbfa2e8ff8728e7bf795996dc976f"
+      "bytes": 7428,
+      "sha256": "4f9d80b6b9000537b8ea40b0749697f3d7a14b91b73562f5a3706e5de759e188"
     },
     {
       "path": "docs/RELEASE-REVIEW.md",
-      "bytes": 4317,
-      "sha256": "5a70f50bac13555b17886c1c61bd8671e197b49fd8158059fd804c381f208630"
+      "bytes": 6956,
+      "sha256": "8a004ea6e61bac118f59f64b1ecaa55946304c584a4f420d8277a89ea985a9b3"
     },
     {
       "path": "docs/RUNTIME-NOTICES.txt",
@@ -107,6 +112,16 @@
       "sha256": "02cc428d3b069cb9b0daaca8dce4e81bddda12a93d6fbd22b0114862256dffd7"
     },
     {
+      "path": "docs/decision-review.png",
+      "bytes": 192446,
+      "sha256": "64481f731ac6a5b509e1078443237b9fedb5c0b0e602a892270a554b96220a7c"
+    },
+    {
+      "path": "docs/discussion-demo.png",
+      "bytes": 99229,
+      "sha256": "318b5dbec36bf70915f61942b7a55dc11cc9176510f1c66149654a19f4600092"
+    },
+    {
       "path": "docs/session-picker.png",
       "bytes": 53532,
       "sha256": "ee2eb7ef5c6c6b36a8153ece6a7f040d0493574b06fd94bf329e653f3c1bb2d5"
@@ -117,19 +132,9 @@
       "sha256": "a7f6b61bd170908ce824511a317ec9b25d9c1757bd55071c1597286afb0497bc"
     },
     {
-      "path": "LICENSE",
-      "bytes": 11358,
-      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
-    },
-    {
-      "path": "README.md",
-      "bytes": 6689,
-      "sha256": "61654d5c00466ec72ccb5e968c34fb4874b1ec1ad3b9add0030a1812f7a445ad"
-    },
-    {
       "path": "setup/deploy.ps1",
-      "bytes": 2430,
-      "sha256": "37606baaf24b74d2fc2f6541aebbe6b096d98a5e4994c1f4254ee24e01d2ce4e"
+      "bytes": 2471,
+      "sha256": "74c09aabbdd283ab7826a7c72e51950d940d4f84b82b501cc6ea6a9e26fc9822"
     },
     {
       "path": "setup/doctor.mjs",
@@ -140,6 +145,11 @@
       "path": "setup/start-core.mjs",
       "bytes": 4391,
       "sha256": "b85c22a9c8abd75fa051db251d974f740ceabf7aaf3711a2a640cce648ff72c8"
+    },
+    {
+      "path": "setup/update-manifest.mjs",
+      "bytes": 2511,
+      "sha256": "065f012a09c20957eaaae3958eace3de88763212171d8b518ea84c9f8b66fe9f"
     },
     {
       "path": "setup/verify-package.mjs",
@@ -153,8 +163,8 @@
     },
     {
       "path": "solo-cockpit/apps/hub/src/agent-room-mcp.ts",
-      "bytes": 75049,
-      "sha256": "a32ccfd305dbb0c077789a3a46d103e9f2b24c0bf0365be1fb1e4daa2412d1dd"
+      "bytes": 76078,
+      "sha256": "c4d38a02cae3826aef8245da6e665e82a45ce7d1cfe85bd23cb37081e4d6481f"
     },
     {
       "path": "solo-cockpit/apps/hub/src/artifacts.ts",
@@ -172,9 +182,24 @@
       "sha256": "7cae8979a15463804c0ba20568b00f4973b58a6c04d69d81beb10ef7a3d58578"
     },
     {
+      "path": "solo-cockpit/apps/hub/src/chatgpt-mcp.test.ts",
+      "bytes": 8164,
+      "sha256": "dfb2054de5b93781ef402e38b196c1e5daaa30a07c4996f26c66b2f27bf88550"
+    },
+    {
+      "path": "solo-cockpit/apps/hub/src/chatgpt-mcp.ts",
+      "bytes": 19148,
+      "sha256": "e7e6e6d388ee94ca9b93a4e1e8f31787200420f594b471bf550008f4dd821dee"
+    },
+    {
       "path": "solo-cockpit/apps/hub/src/db.ts",
       "bytes": 53446,
       "sha256": "135e7668a30ecea0dd3e60769fa31b46b62fe94db11ceb6a9175e33161de6fcf"
+    },
+    {
+      "path": "solo-cockpit/apps/hub/src/decision-v2.test.ts",
+      "bytes": 9997,
+      "sha256": "6d1191d6fe8c44c54a54552b21b880fe231ff0c85d8d3b4cc4fc3e87bb807f30"
     },
     {
       "path": "solo-cockpit/apps/hub/src/discussion-integration.test.ts",
@@ -198,8 +223,8 @@
     },
     {
       "path": "solo-cockpit/apps/hub/src/hub.test.ts",
-      "bytes": 168323,
-      "sha256": "1a44809675ab794cb0277ca66912fbce6fd0dd8e79d28c5e841c7269929b63dc"
+      "bytes": 168121,
+      "sha256": "e728437031652362c2305ef15c50da314cca5f6c89a4349896dd300f07f99286"
     },
     {
       "path": "solo-cockpit/apps/hub/src/index.ts",
@@ -213,13 +238,13 @@
     },
     {
       "path": "solo-cockpit/apps/hub/src/plan-boundary.test.ts",
-      "bytes": 9426,
-      "sha256": "6f5e41fc92b80323d581b46253dab5a9f80e8f37abde5028c69e18df6028aef9"
+      "bytes": 9885,
+      "sha256": "7af593e67f529638a43823a77ccdf0db04ecac125858e034f53c3836b3436d78"
     },
     {
       "path": "solo-cockpit/apps/hub/src/plan-dispatch.test.ts",
-      "bytes": 8858,
-      "sha256": "a4b927f7aa5c48214961be51a750a8610997afc2fc7ba2be6322b69addc1168f"
+      "bytes": 9173,
+      "sha256": "3ce47f6e75fc1d5550c9921f71e84e1bc2594f5a929bb0fe02c0ceb90d469e5a"
     },
     {
       "path": "solo-cockpit/apps/hub/src/plan-dispatch.ts",
@@ -228,13 +253,13 @@
     },
     {
       "path": "solo-cockpit/apps/hub/src/plan-http.test.ts",
-      "bytes": 10119,
-      "sha256": "8736a2a2d2e9f3c07a6a8dcbc404d07dc872a4dface3b85f415e4f73dc289f55"
+      "bytes": 10165,
+      "sha256": "a2d255fa538b3d347c94b06faeda39826a41ff0b801f289d0e31bbc86d30522a"
     },
     {
       "path": "solo-cockpit/apps/hub/src/plan-send-guard.test.ts",
-      "bytes": 7939,
-      "sha256": "e5f5e5896a9b14d0a387cb111d9ec6ab9481dc93a3ffe38a20dd989928bbacfc"
+      "bytes": 8298,
+      "sha256": "c3c0754ec282361291718b1b20d0255a1f95693ad3e5283a2edb250aef2aab98"
     },
     {
       "path": "solo-cockpit/apps/hub/src/plan-synthesis.test.ts",
@@ -248,8 +273,8 @@
     },
     {
       "path": "solo-cockpit/apps/hub/src/quota-ledger.ts",
-      "bytes": 11560,
-      "sha256": "32240eda8439179bb96520bc562e10874b05b14c0559e264aafba94e525e8d9f"
+      "bytes": 11696,
+      "sha256": "7d6c581cb03cefd0f201aead3e50de20301e4fba2295b447afb373098cbb3f94"
     },
     {
       "path": "solo-cockpit/apps/hub/src/relay-ledger.ts",
@@ -273,8 +298,8 @@
     },
     {
       "path": "solo-cockpit/apps/hub/src/relay-queue-scan.test.ts",
-      "bytes": 7995,
-      "sha256": "b905e2d11c36ef4ef2c2e1c74bb057b490b40ae624b00618f69420805ce98278"
+      "bytes": 8234,
+      "sha256": "909e9e8d2dd680d861857e558ea0a262dd009585716296f2e4c6aa41b1623bc3"
     },
     {
       "path": "solo-cockpit/apps/hub/src/relay-recovery.test.ts",
@@ -288,18 +313,18 @@
     },
     {
       "path": "solo-cockpit/apps/hub/src/room-brain.ts",
-      "bytes": 24520,
-      "sha256": "9e2664cf471a2e468898123a05ee6611e998d43bc768434b63abe760f9b6db51"
+      "bytes": 30158,
+      "sha256": "a0f642ef7495bd323a75867186439e93e48d3e7839da6835551cd2f5777261e3"
     },
     {
       "path": "solo-cockpit/apps/hub/src/rooms.ts",
-      "bytes": 195916,
-      "sha256": "36c8f26380d58cb5e2f85f6ea9384cd909e351e9facaf38d6e725840ae3ff4dd"
+      "bytes": 213188,
+      "sha256": "26ba8ae3ce61aea33f793a935c4b6b5ce17135285f21837727e6577980ff1f43"
     },
     {
       "path": "solo-cockpit/apps/hub/src/server.ts",
-      "bytes": 349269,
-      "sha256": "448dde69c0d67a7d9375c9a784b9ee240d4f4d1e537f0be7b3c738ba4ef73bbf"
+      "bytes": 375270,
+      "sha256": "a4f3c2dad98b34fd8f63e358ce486cb19a138410c14302410aa0c14928c63ad7"
     },
     {
       "path": "solo-cockpit/apps/hub/src/settings.ts",
@@ -308,8 +333,8 @@
     },
     {
       "path": "solo-cockpit/apps/hub/src/studio.ts",
-      "bytes": 255441,
-      "sha256": "e6b332d70bb4ebc413691ecd133d64f3333ac31195362f54318be8fa33d4d649"
+      "bytes": 257242,
+      "sha256": "90f15b79f12cc1780ff7495dd38a54ad924b7c3d2c0e3b495507dae4b7eb7b5f"
     },
     {
       "path": "solo-cockpit/apps/hub/src/tool-core.ts",
@@ -388,8 +413,8 @@
     },
     {
       "path": "solo-cockpit/apps/hub/src/worktree-studio.test.ts",
-      "bytes": 39344,
-      "sha256": "2a331772b61e11bf4eef8004be3d1c06a922c4becbaf649ae2c5e04ca9ca02a9"
+      "bytes": 58753,
+      "sha256": "858e43b2005342fec12fa86805dad03e6d04a81165b5d9e44f63ecce0419211a"
     },
     {
       "path": "solo-cockpit/apps/hub/tsconfig.json",
@@ -428,8 +453,8 @@
     },
     {
       "path": "solo-cockpit/apps/node-runner/src/adapters/types.ts",
-      "bytes": 12986,
-      "sha256": "c7e900365b5b4be1a7176952c08d203662ef88699687c5f68b2a96b5c8f6e9e4"
+      "bytes": 18816,
+      "sha256": "437190c5e6979a158e9b10005bf0a6380a7c2a218491ffb749432302ddca7840"
     },
     {
       "path": "solo-cockpit/apps/node-runner/src/codex-lock-release.test.ts",
@@ -462,6 +487,11 @@
       "sha256": "b11acc831a0fb8fad09780dfa75f1eaa76fe16e366ac90c26b93ea0010c24d2e"
     },
     {
+      "path": "solo-cockpit/apps/node-runner/src/grok-approval.test.ts",
+      "bytes": 3086,
+      "sha256": "bedea1aa271aae23f79721332b51f0fb746f746c8f6f6b3df3946a5a18ecbc2b"
+    },
+    {
       "path": "solo-cockpit/apps/node-runner/src/index.ts",
       "bytes": 2993,
       "sha256": "7943dfcb21acf5db73c07985cd192fe3c88fb7cad62b7f94af877b0f2df8db5c"
@@ -483,8 +513,8 @@
     },
     {
       "path": "solo-cockpit/apps/node-runner/src/runner.ts",
-      "bytes": 39411,
-      "sha256": "6da45a2166f8fde0f4f6ac1ed79b4130996179e4be1a0bb61f02858ce9cf3b79"
+      "bytes": 40127,
+      "sha256": "4f991aa2221e3f7c71e80a86753fe8f08e01a909431cba7be15cf446947a53d9"
     },
     {
       "path": "solo-cockpit/apps/node-runner/src/session-reconcile.test.ts",
@@ -498,18 +528,18 @@
     },
     {
       "path": "solo-cockpit/apps/node-runner/src/session-scanner.test.ts",
-      "bytes": 4949,
-      "sha256": "030bba53a23e00e62686bc4274ef2a74a3ebd19eae7d2f9276218a77305fe137"
+      "bytes": 14035,
+      "sha256": "ff5021bc2ccfea45f00a515fc25b4f48d410b4d12d0526be44ae37d7d09ce435"
     },
     {
       "path": "solo-cockpit/apps/node-runner/src/session-scanner.ts",
-      "bytes": 169942,
-      "sha256": "954cd8e5a0e7b8099c597273725dc5f963ac472dcdb719d100b2ea3c2ca5e756"
+      "bytes": 202504,
+      "sha256": "62a0bc64831039312f5d3fcec3a9e89e83cad5688fd12daeeeb4904092e38f28"
     },
     {
       "path": "solo-cockpit/apps/node-runner/src/session-sender.ts",
-      "bytes": 90165,
-      "sha256": "b48ecf1ae1fdfb6d6f36b5eaf6b0ce869fac95a88e31cbd301f771021d8097fe"
+      "bytes": 102607,
+      "sha256": "87b8251948cd44eccaa86260aadbffac2623eb6d06008540827bbf480f9fc7f3"
     },
     {
       "path": "solo-cockpit/apps/node-runner/src/workbuddy-delivery.test.ts",
@@ -533,13 +563,13 @@
     },
     {
       "path": "solo-cockpit/apps/web/src/App.tsx",
-      "bytes": 387131,
-      "sha256": "7fd53a710389d6c030418264767a2e89ae1e94f95bc9b5d4bdf8567e3168a46e"
+      "bytes": 404622,
+      "sha256": "bcaf57099ad5c0fb383aba4e8d10bc0037e372c476ec046c32361d8cfc408947"
     },
     {
       "path": "solo-cockpit/apps/web/src/components/ArtifactDrawer.tsx",
-      "bytes": 12390,
-      "sha256": "c5c0ad32900638e34b7f4f597d3f863cb1054d2fbc52c25ee8f8464ccd0ed8e8"
+      "bytes": 13997,
+      "sha256": "ecd6bc9de34c6c28df152897074eb8eac7f8cddfae32150f7a747816c9aee909"
     },
     {
       "path": "solo-cockpit/apps/web/src/components/AttentionSidebar.tsx",
@@ -558,8 +588,13 @@
     },
     {
       "path": "solo-cockpit/apps/web/src/components/ChatView.tsx",
-      "bytes": 34372,
-      "sha256": "59f06df5ba53fd52de110029500df847ced061b9a8637176a04c4e8b0a60ff55"
+      "bytes": 34505,
+      "sha256": "5e07ca540c78b9b0f3e159efaa1d6c24863e911b768fe0d7ee6623d107e900f2"
+    },
+    {
+      "path": "solo-cockpit/apps/web/src/components/DecisionPanel.tsx",
+      "bytes": 22202,
+      "sha256": "ba93a6a134af85ac0b0e2ca00096b195cc593bdedbb62f842fe6b8402c193188"
     },
     {
       "path": "solo-cockpit/apps/web/src/components/DialogueRoomPane.tsx",
@@ -568,13 +603,13 @@
     },
     {
       "path": "solo-cockpit/apps/web/src/components/MarkdownBody.tsx",
-      "bytes": 8990,
-      "sha256": "00c67700cda19eb3f20c880860775189252899482ec237c406f56c0364917930"
+      "bytes": 26215,
+      "sha256": "eb95d473967619922c3d403d0d27418ed0abdc8d509177dc3b299c3cef023431"
     },
     {
       "path": "solo-cockpit/apps/web/src/components/Modals.tsx",
-      "bytes": 26842,
-      "sha256": "ebe80034952ceb45b6ad9b1b4c0ad2e10a6d99a8b891764f0abb8da8a0f5c268"
+      "bytes": 26942,
+      "sha256": "5b7b5c218d8adc981c53a2b8f3c0df48420b5d423d35b8305258f6ac1c742b42"
     },
     {
       "path": "solo-cockpit/apps/web/src/components/PairingGate.tsx",
@@ -583,28 +618,28 @@
     },
     {
       "path": "solo-cockpit/apps/web/src/components/SettingsModal.tsx",
-      "bytes": 21374,
-      "sha256": "312fc10c65975a9d0762d039277e03a65378cdce1e9472bf6d3a0990e16fb4c8"
+      "bytes": 25850,
+      "sha256": "641794de6e68684fd6ab48eba4d213ff1a43992772254658e41fbe6c1c2bef03"
     },
     {
       "path": "solo-cockpit/apps/web/src/components/SimpleModals.tsx",
-      "bytes": 58846,
-      "sha256": "1e0b0cee05634a2e7b109bbf32b325e0937db6f2f559112e6d733ecf4593d94b"
+      "bytes": 75531,
+      "sha256": "795b5c357bf1ee9cc0a10b5d0ba0e9b89c60e14c3b7dcb468894eae2828f89e3"
     },
     {
       "path": "solo-cockpit/apps/web/src/components/SplitSessionPane.tsx",
-      "bytes": 10613,
-      "sha256": "48c3ae6645e826c52990c03abd42243854bcf25fd7685203a1b250d25cdccc8e"
+      "bytes": 10726,
+      "sha256": "d7a5fea63c30fa0a2944718ca7316cad1e8687d2ffe0191c6e7798a4664342a7"
     },
     {
       "path": "solo-cockpit/apps/web/src/components/StudioBoard.tsx",
-      "bytes": 114573,
-      "sha256": "b910d61344cd066f9b67c2873c683f2147d7f6e09d9054de6e4e1ad482030679"
+      "bytes": 114697,
+      "sha256": "02bfab8a257c068f3cc4585de9575c103052d25dd28ad1beb18c83bc19413ee2"
     },
     {
       "path": "solo-cockpit/apps/web/src/components/ToolBadge.tsx",
-      "bytes": 2373,
-      "sha256": "2f21504505e63973d8b6adfd983a202ea942ceca857b1a35f2ad02155172d472"
+      "bytes": 2697,
+      "sha256": "871c968942d78ecbbcf695dd7764ca8023a46d74f306995e4d07dfaf7bcb7cbb"
     },
     {
       "path": "solo-cockpit/apps/web/src/components/TopBar.tsx",
@@ -633,8 +668,8 @@
     },
     {
       "path": "solo-cockpit/apps/web/src/core/api.ts",
-      "bytes": 84122,
-      "sha256": "8f2360196982c7475332259c3bc31facf82e23b81879ed82353eccfcb1834dac"
+      "bytes": 87655,
+      "sha256": "a9355ff6b415bb32d6cf8e0c86a0b279b133e13394b5892851357d21f8a76b4d"
     },
     {
       "path": "solo-cockpit/apps/web/src/core/attachments.ts",
@@ -650,6 +685,11 @@
       "path": "solo-cockpit/apps/web/src/core/event-store.ts",
       "bytes": 12710,
       "sha256": "982b62c76f4b7f5ec9a6ad65a3d578913c6f4c91d58fda4e510651a5ce2d6914"
+    },
+    {
+      "path": "solo-cockpit/apps/web/src/core/markdown-media.ts",
+      "bytes": 6511,
+      "sha256": "a51894b28fe61cbef0d5e87a0dc11a3496606af56abc94c820f930d387de6623"
     },
     {
       "path": "solo-cockpit/apps/web/src/core/studio-command-scope.ts",
@@ -690,6 +730,16 @@
       "path": "solo-cockpit/apps/web/tests/dsh-room-turn.test.ts",
       "bytes": 2882,
       "sha256": "d13780635be27b20c2a9ed425e552e6e1b3f0bf321dad942935921a0ba573093"
+    },
+    {
+      "path": "solo-cockpit/apps/web/tests/markdown-media.test.ts",
+      "bytes": 2700,
+      "sha256": "97bfb9dd88956451bea803b07c208444a802f59d498d719f885904239689aeb6"
+    },
+    {
+      "path": "solo-cockpit/apps/web/tests/room-roles.test.ts",
+      "bytes": 3744,
+      "sha256": "5394133c721d47ca91604db331eb4d2ce93b19e4e488b8cc8046447b9b0b4356"
     },
     {
       "path": "solo-cockpit/apps/web/tests/studio-command-scope.test.ts",
@@ -738,8 +788,8 @@
     },
     {
       "path": "solo-cockpit/packages/contracts/package.json",
-      "bytes": 546,
-      "sha256": "b7a7cf39b2765b00c20082774fd1ffdc2a7081c4eb4a826dc19c5279dadf940e"
+      "bytes": 655,
+      "sha256": "f5c5c6164f8ddca9e4889a6a342dbf0bfdfee02213c64211ab7521b6ec1b9c65"
     },
     {
       "path": "solo-cockpit/packages/contracts/src/codex-task-paths.ts",
@@ -753,18 +803,23 @@
     },
     {
       "path": "solo-cockpit/packages/contracts/src/index.ts",
-      "bytes": 166,
-      "sha256": "7cef26ed1555ecfcd3c97ca9c396039a4a0bab248037d40eefe8e229b4cbd313"
+      "bytes": 199,
+      "sha256": "172b368b154123c6ed74576d0bef96c548b36a7298bdda2a9f4aa08927e36629"
     },
     {
       "path": "solo-cockpit/packages/contracts/src/protocol.ts",
-      "bytes": 17007,
-      "sha256": "49c8cbe56497e1b06e712af0b2894ed79c4022f057bd8f1d295dcfdfca33b474"
+      "bytes": 17108,
+      "sha256": "ebdb07e11b8c22670220388a1d8248c26b2b2a0fea2ab3308e639d62405444eb"
+    },
+    {
+      "path": "solo-cockpit/packages/contracts/src/room-roles.ts",
+      "bytes": 13451,
+      "sha256": "8fe7e94f784acd69296b88edfe68d17c5847f59bb5deff63742ebf4bfb1d192d"
     },
     {
       "path": "solo-cockpit/packages/contracts/src/types.ts",
-      "bytes": 48606,
-      "sha256": "63a33818145deab66be16639598a679ae15f239f254c4a02b64bc789e9ca7adb"
+      "bytes": 51972,
+      "sha256": "fdeb4233301faebc4bcf8b7fe44ad023fd4a7823c3f5177dc35283f2c9868e70"
     },
     {
       "path": "solo-cockpit/packages/contracts/src/utils.ts",
@@ -788,23 +843,33 @@
     },
     {
       "path": "solo-cockpit/packages/dsh-workbench/lib/client.js",
-      "bytes": 16054,
-      "sha256": "a7da788d3c9b3cca76e8ff5241873b33ebcb0091ab02a2c5adef10058f7446b7"
+      "bytes": 16102,
+      "sha256": "bd03d6ab22ce8ee3a2f9adf02cd1fa237d3e397cea2ecd4aa3db6fdbec2f7517"
     },
     {
       "path": "solo-cockpit/packages/dsh-workbench/lib/index.js",
-      "bytes": 74164,
-      "sha256": "4fb8022e15768edc65a4f694201a27cafd8562b9e6037084a8bc57c1e8f81574"
+      "bytes": 78787,
+      "sha256": "2eaf3a535830aaa1bf2b2e5137e9b0fd8b43e2c4fd5e2dda5c621144980af0b1"
+    },
+    {
+      "path": "solo-cockpit/packages/dsh-workbench/lib/mobile-bridge.js",
+      "bytes": 3583,
+      "sha256": "206d02a205a1dfdc01d9e50fdb06987181ea33b474774f44e316e9cbaa973345"
     },
     {
       "path": "solo-cockpit/packages/dsh-workbench/package.json",
-      "bytes": 978,
-      "sha256": "d35529ea48dd03071642c52d84145175d4e6973b9cde947c55c84a0bb6f8b279"
+      "bytes": 1003,
+      "sha256": "ade51d719694731b20f004a8b04c01c188a15dbc1b30091e2a4b4263023a64b5"
     },
     {
       "path": "solo-cockpit/packages/dsh-workbench/test/discussion-transport.test.js",
-      "bytes": 23019,
-      "sha256": "609caaa288bb485c8c634a0870d866a039412a7af9b2919f3cdd5dae3de2b9c8"
+      "bytes": 23091,
+      "sha256": "9269c4a5bb0cf81ae224d530af5c9c151b4a13b55619e22f8be6b0ddfadd9115"
+    },
+    {
+      "path": "solo-cockpit/packages/dsh-workbench/test/dsh-compatibility.test.mjs",
+      "bytes": 3376,
+      "sha256": "123c6eecb2eb54ffecb166ec80b3d1db73a556be36a8defb52f072688e8d9cbb"
     },
     {
       "path": "solo-cockpit/pnpm-lock.yaml",
@@ -825,6 +890,16 @@
       "path": "solo-cockpit/scripts/connect-hermes-mcp.ps1",
       "bytes": 1992,
       "sha256": "0e00da11943e7cadd4752123dcd59615ca9191aab1adefddfeed4557b218f2b0"
+    },
+    {
+      "path": "solo-cockpit/scripts/decision-v2-release.md",
+      "bytes": 3343,
+      "sha256": "d60cc3ead9f46ed7f60c1b008368be0b5a484d5bdd474fc1c2c783e502b07b28"
+    },
+    {
+      "path": "solo-cockpit/scripts/decision-v2-release.mjs",
+      "bytes": 10634,
+      "sha256": "975b1d8af634b5016180e8bb5ef3e932dc8aefadde37e427b88926034fa67d46"
     },
     {
       "path": "solo-cockpit/scripts/deploy-win2019.ps1",
@@ -848,8 +923,8 @@
     },
     {
       "path": "solo-cockpit/scripts/start-local.mjs",
-      "bytes": 7348,
-      "sha256": "889447964619e68a516dd781741fa94e016295bd9041216756781744c8244420"
+      "bytes": 7432,
+      "sha256": "f873c279f3d5204b3d64fc6157b556670051df55982db0756053d1e1f8cc0c38"
     },
     {
       "path": "solo-cockpit/scripts/uninstall-dsh-workbench.ps1",

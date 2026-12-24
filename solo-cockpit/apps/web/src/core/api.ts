@@ -5,6 +5,8 @@ import type {
   ExternalSessionDetail,
   ExternalSessionSummary,
   ExternalToolKind,
+  RoomSquadPresetId,
+  RoomTacticalRoleId,
   SessionArtifactPreview,
   SnapshotResponse,
   UiWsServerMsg,
@@ -22,6 +24,21 @@ const API_ROOT = DSH_PLUGIN_BASE ? `${DSH_PLUGIN_BASE}/hub` : '';
 
 function apiUrl(path: string): string {
   return `${API_ROOT}${path}`;
+}
+
+/** 构造受鉴权本地/节点图片直出 URL（自动兼容独立浏览器与 DSH 嵌入式插件模式） */
+export function buildLocalImageUrl(opts: {
+  filePath: string;
+  nodeId?: string;
+  cwd?: string;
+  download?: boolean;
+}): string {
+  const qs = new URLSearchParams();
+  qs.set('path', opts.filePath);
+  if (opts.nodeId) qs.set('nodeId', opts.nodeId);
+  if (opts.cwd) qs.set('cwd', opts.cwd);
+  if (opts.download) qs.set('download', '1');
+  return apiUrl(`/api/sessions/image?${qs.toString()}`);
 }
 
 function writeHeaders(includeCsrf = true): Record<string, string> {
@@ -338,6 +355,7 @@ export async function createGroupChat(opts: {
   sourceRoomId?: string;
   teamGroupId?: string;
   teamGroupName?: string;
+  squadPreset?: RoomSquadPresetId;
   question?: string;
   maxRounds?: number;
   allowFallback?: boolean;
@@ -348,6 +366,8 @@ export async function createGroupChat(opts: {
     cwd?: string;
     sessionTitle?: string;
     roleLabel: string;
+    tacticalRole?: RoomTacticalRoleId;
+    roleBrief?: string;
     model?: string;
     reasoningEffort?: string;
     allowFallback?: boolean;
@@ -450,6 +470,57 @@ export async function releaseCodexLocks(
     throw new Error(data.summary || data.error || `释放 Codex 缓存锁失败 (${res.status})`);
   }
   return data as ReleaseCodexLocksResponse;
+}
+
+/** 独立「待你取舍 / 拍板」板块：请 DSH 主脑梳理当前分歧并生成结构化选择题 */
+export async function summarizeRoomDecisions(
+  roomId: string,
+  opts?: { focus?: string }
+): Promise<{ ok: boolean; request?: import('@cockpit/contracts').RoomBrainRequestRecord }> {
+  const res = await fetch(apiUrl(`/api/rooms/${encodeURIComponent(roomId)}/decisions/summarize`), {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: writeHeaders(true),
+    body: JSON.stringify(opts ?? {}),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    request?: import('@cockpit/contracts').RoomBrainRequestRecord;
+    error?: string;
+  };
+  if (!res.ok || !data.ok) throw new Error(data.error ?? `召唤 DSH 总结取舍项失败 (${res.status})`);
+  return { ok: true, request: data.request };
+}
+
+/** 明确提交当前卡片的动作，只有 execute 能请求主脑执行。 */
+export async function decideRoomDecision(
+  roomId: string,
+  decisionId: string,
+  body: import('@cockpit/contracts').RoomDecisionInput
+): Promise<{
+  ok: boolean;
+  decision: import('@cockpit/contracts').RoomDecisionCard;
+  brainRequest?: Pick<import('@cockpit/contracts').RoomBrainRequestRecord, 'requestId' | 'status'>;
+}> {
+  const res = await fetch(
+    apiUrl(`/api/rooms/${encodeURIComponent(roomId)}/decisions/${encodeURIComponent(decisionId)}/respond-v2`),
+    {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: writeHeaders(true),
+      body: JSON.stringify(body),
+    }
+  );
+  const data = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    decision?: import('@cockpit/contracts').RoomDecisionCard;
+    brainRequest?: Pick<import('@cockpit/contracts').RoomBrainRequestRecord, 'requestId' | 'status'>;
+    error?: string;
+  };
+  if (!res.ok || !data.ok || !data.decision) {
+    throw new Error(data.error ?? `提交拍板失败 (${res.status})`);
+  }
+  return { ok: true, decision: data.decision, brainRequest: data.brainRequest };
 }
 
 /** ==================== 工作室（Studio）协同 API ==================== */
@@ -863,6 +934,7 @@ export async function reviewStudioTask(
   taskId: string,
   body: {
     handoffRev: number;
+    expectedTaskRevision: number;
     verdict: 'approved' | 'rejected';
     reproSteps?: string;
     comment?: string;
@@ -2292,6 +2364,31 @@ export async function failRoomBrainRequest(
       body: JSON.stringify({ errorReason, claimedBy }),
     }
   ).catch(() => {});
+}
+
+export interface ChatGptMcpConfig {
+  endpointPath: string;
+  localUrl: string;
+  defaultModel: string;
+  defaultReasoningEffort: string;
+  tools: string[];
+}
+
+export async function fetchChatGptMcpConfig(): Promise<ChatGptMcpConfig> {
+  const res = await fetch(apiUrl('/api/settings/chatgpt-mcp'), { credentials: 'same-origin', cache: 'no-store' });
+  if (!res.ok) throw new Error(`读取 ChatGPT MCP 配置失败 (${res.status})`);
+  return res.json();
+}
+
+export async function rotateChatGptMcpSecret(): Promise<ChatGptMcpConfig> {
+  const res = await fetch(apiUrl('/api/settings/chatgpt-mcp'), {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: writeHeaders(true),
+    body: JSON.stringify({}),
+  });
+  if (!res.ok) throw new Error(`重置 ChatGPT MCP 路径令牌失败 (${res.status})`);
+  return res.json();
 }
 
 export interface WsCallbacks {

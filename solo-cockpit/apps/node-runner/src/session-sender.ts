@@ -64,7 +64,13 @@ export function classifyChannelError(rawMessage: string, hints?: { writerLocked?
   }
   return { code: 'UNKNOWN', userMessage: msg || '未知通道错误' };
 }
-import { getWorkBuddyConfigDir, invalidateCodexExeCache, resolveFullWorkBuddyCli, resolveSafeSpawn } from './adapters/types.js';
+import {
+  getWorkBuddyConfigDir,
+  invalidateCodexExeCache,
+  readWindowsSystemProxyEnv,
+  resolveFullWorkBuddyCli,
+  resolveSafeSpawn,
+} from './adapters/types.js';
 import {
   formatAntigravityModelAndEffort,
   formatEffortLabel,
@@ -159,6 +165,8 @@ export interface SendLocalSessionOptions {
   preferredModel?: string;
   /** 可选：显式期望推理档位 */
   preferredEffort?: string;
+  /** 可选：只读模式（如破局红队角色；支持 ACP session/set_mode=ask 且自动拒绝写入审批请求） */
+  readOnlyMode?: boolean;
   /** 实时交互进度回调（phase='accepted' 时必须附带 nativeRequestId 与 targetSessionId） */
   onProgress?: (phase: string, detail?: string, meta?: SessionProgressMeta) => void;
 }
@@ -191,6 +199,12 @@ export async function sendMessageToLocalToolSession(opts: SendLocalSessionOption
   }
   if (opts.tool === 'opencode') {
     return sendOpenCodeMessage({ ...opts, cwd, message });
+  }
+  if (opts.tool === 'grok') {
+    return sendGrokBuildMessage({ ...opts, cwd, message });
+  }
+  if (opts.tool === 'chatgpt') {
+    throw new Error('ChatGPT 聊天模式（GPT-6.2 · Extra High）通过远程 MCP 或讨论室手动回填参与讨论，无需本机 CLI 投递');
   }
   throw new Error('DeepSeek Harness 原生会话由本机 DSH 插件直接驱动，请确认 DeepSeek Harness Desktop 处于运行状态');
 }
@@ -243,7 +257,22 @@ function cleanShortCodexCmd(command: unknown): string {
 function parseRpcErrorText(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err);
   try {
-    const parsed = JSON.parse(raw) as { message?: string };
+    const parsed = JSON.parse(raw) as {
+      message?: string;
+      data?: { details?: string; message?: string };
+    };
+    const detail =
+      typeof parsed.data?.details === 'string' && parsed.data.details.trim()
+        ? parsed.data.details.trim()
+        : typeof parsed.data?.message === 'string' && parsed.data.message.trim()
+          ? parsed.data.message.trim()
+          : '';
+    if (detail) {
+      if (parsed.message && parsed.message.trim() && parsed.message.trim().toLowerCase() !== 'internal error') {
+        return `${parsed.message.trim()}: ${detail}`;
+      }
+      return detail;
+    }
     if (typeof parsed.message === 'string' && parsed.message.trim()) return parsed.message.trim();
   } catch {
     // not json
@@ -2086,6 +2115,285 @@ async function sendOpenCodeMessage(opts: SendLocalSessionOptions & { cwd: string
       reply: fullText.trim() || '（OpenCode 已完成回合）',
       thoughts: thoughts.trim() || undefined,
       tools: tools.length > 0 ? tools : undefined,
+      durationMs: Date.now() - startTs,
+    };
+  } finally {
+    try {
+      child.stdin?.end();
+    } catch {
+      // ignore
+    }
+    setTimeout(() => {
+      if (!closed) child.kill();
+    }, 300);
+  }
+}
+
+/**
+ * Grok Build（Cursor Agent CLI）原生 ACP 通道发送器：
+ * - 直接复用本机官方 cursor-agent acp（通过 resolveSafeSpawn 直启内置 node.exe + index.js，零 PowerShell 包装）
+ * - 自动注入 Windows 系统代理环境变量（且保留 NO_PROXY=127.0.0.1,localhost）
+ * - 支持原会话 session/load 直连（失败且 allowFallback 时自动 session/new + 同上下文热交接）
+ * - 支持 readOnlyMode（破局红队自动切 session/set_mode='ask' 并拒绝写操作权限请求）
+ */
+/**
+ * 识别 Grok Build (`cursor-agent acp`) 将上游错误当作普通正文吐出的情形，
+ * 避免工作台把 `Error: RetriableError: [resource_exhausted] Error` 误记为正式发言并跳过自动重试。
+ */
+export function classifyGrokInlineErrorReply(
+  trimmedReply: string,
+  toolCount: number
+): { kind: 'quota' | 'retriable'; message: string } | null {
+  if (toolCount > 0 || !trimmedReply) return null;
+  if (/^(?:upgrade your plan to continue|you['’]?ve hit your usage limit|model unavailable on free)/i.test(trimmedReply)) {
+    return { kind: 'quota', message: `Grok Build ACP 额度受限：${trimmedReply} (Get Cursor Pro)` };
+  }
+  if (
+    /^Error:\s*(?:RetriableError|ConnectError|ResourceExhausted|InternalError)\b/i.test(trimmedReply) ||
+    (trimmedReply.length < 240 && /\[(?:resource_exhausted|unavailable|deadline_exceeded|internal)\]/i.test(trimmedReply))
+  ) {
+    return { kind: 'retriable', message: `Grok Build ACP 上游瞬时过载（RESOURCE_EXHAUSTED，可自动重试）：${trimmedReply}` };
+  }
+  return null;
+}
+
+async function sendGrokBuildMessage(opts: SendLocalSessionOptions & { cwd: string; message: string }): Promise<SessionSendResult> {
+  const startTs = Date.now();
+  const allowFallback = opts.allowFallback !== false;
+  const resumeSessionId = opts.sessionId?.trim() || undefined;
+  const resolved = resolveSafeSpawn('cursor-agent', ['acp']);
+  if (!resolved) {
+    throw new Error('本机未检测到 cursor-agent CLI（请先安装官方 Cursor/Grok Build Agent CLI 并执行 agent login）');
+  }
+
+  const localAppData = process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local');
+  const proxyEnv = readWindowsSystemProxyEnv();
+  const sourceDetail = resumeSessionId ? readLocalSessionDetail('local', 'local', 'grok', resumeSessionId, 8) : null;
+
+  opts.onProgress?.('connecting', resumeSessionId ? '正在通过 ACP 连接 Grok Build 原对话…' : '正在启动 Grok Build (ACP) 会话…');
+
+  const child = spawn(resolved.executable, resolved.args, {
+    cwd: opts.cwd,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+    env: {
+      ...process.env,
+      ...proxyEnv,
+      CURSOR_INVOKED_AS: 'cursor-agent',
+      NODE_COMPILE_CACHE: process.env.NODE_COMPILE_CACHE || join(localAppData, 'cursor-compile-cache'),
+      PYTHONUTF8: '1',
+      PYTHONIOENCODING: 'utf-8',
+    },
+  });
+
+  let nextId = 1;
+  const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+  let fullText = '';
+  let thoughts = '';
+  let stderrTail = '';
+  let closed = false;
+  const tools: ExternalChatToolItem[] = [];
+
+  const sendRaw = (obj: unknown) => {
+    if (!closed && child.stdin?.writable) child.stdin.write(JSON.stringify(obj) + '\n');
+  };
+  const callRpc = (method: string, params: unknown, timeoutMs = DEFAULT_TURN_TIMEOUT_MS): Promise<unknown> =>
+    new Promise((resolve, reject) => {
+      const id = nextId++;
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`Grok Build ACP ${method} 超时`));
+      }, timeoutMs);
+      pending.set(id, {
+        resolve: (v) => {
+          clearTimeout(timer);
+          resolve(v);
+        },
+        reject: (e) => {
+          clearTimeout(timer);
+          reject(e);
+        },
+      });
+      sendRaw({ jsonrpc: '2.0', id, method, params });
+    });
+
+  child.stderr?.on('data', (chunk: Buffer) => {
+    const s = chunk.toString('utf8');
+    stderrTail = (stderrTail + s).slice(-1200);
+  });
+
+  const rl = createInterface({ input: child.stdout!, crlfDelay: Infinity });
+  rl.on('line', (line) => {
+    if (!line.trim()) return;
+    let msg: Record<string, unknown>;
+    try {
+      msg = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    // 处理 ACP 服务端发起的权限请求，避免无头模式死锁
+    if (msg.id !== undefined && typeof msg.method === 'string') {
+      if (msg.method === 'session/request_permission') {
+        // 本通道没有人工授权交互，不能按选项顺序或默认值代替操作者授权。
+        sendRaw({ jsonrpc: '2.0', id: msg.id, result: { outcome: { outcome: 'cancelled' } } });
+      } else {
+        sendRaw({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: `Unsupported client method: ${msg.method}` } });
+      }
+      return;
+    }
+    if (msg.id !== undefined && msg.method === undefined) {
+      const p = pending.get(Number(msg.id));
+      if (p) {
+        pending.delete(Number(msg.id));
+        if (msg.error) p.reject(new Error(JSON.stringify(msg.error)));
+        else p.resolve(msg.result);
+      }
+      return;
+    }
+    if (msg.method === 'session/update') {
+      const params = (msg.params as Record<string, unknown>) ?? {};
+      const upd = (params.update as Record<string, unknown>) ?? params;
+      const kind = String(upd.sessionUpdate ?? upd.type ?? '');
+      const c = upd.content as { text?: string } | string | undefined;
+      const text = typeof c === 'string' ? c : typeof c?.text === 'string' ? c.text : typeof upd.text === 'string' ? upd.text : '';
+      if (kind === 'agent_message_chunk' || kind === 'message') {
+        fullText += text;
+        opts.onProgress?.('writing', 'Grok 正在生成回复…');
+      } else if (kind === 'agent_thought_chunk' || kind === 'thought') {
+        thoughts += text;
+        opts.onProgress?.('thinking', 'Grok 正在思考…');
+      } else if (kind === 'tool_call' || kind === 'tool_call_update') {
+        const tName = String(upd.title ?? upd.name ?? 'tool');
+        tools.push({ name: tName, kind: classifyAgyTool(tName), summary: redactText(text || tName).slice(0, 120), ok: true });
+        opts.onProgress?.('tool', `Grok 正在调用 ${tName}`);
+      }
+    }
+  });
+
+  child.on('error', (err) => {
+    closed = true;
+    for (const [, p] of pending) p.reject(new Error(`Grok Build ACP 进程启动失败: ${err.message}`));
+    pending.clear();
+  });
+
+  child.on('exit', (code) => {
+    closed = true;
+    if (pending.size > 0) {
+      const detail = stderrTail.trim() ? `: ${stderrTail.trim().slice(0, 260)}` : '';
+      for (const [, p] of pending) p.reject(new Error(`Grok Build ACP 进程提前退出 (code=${code ?? 'null'})${detail}`));
+      pending.clear();
+    }
+  });
+
+  try {
+    await callRpc(
+      'initialize',
+      {
+        protocolVersion: 1,
+        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+        clientInfo: { name: 'solo-cockpit', version: '0.1.0' },
+      },
+      25_000
+    );
+
+    let sessionId = '';
+    let resumedOriginal: boolean | undefined;
+    let fallbackReason: string | undefined;
+    let activeModelId: string | undefined;
+    let availableModels: Array<{ modelId?: string; name?: string }> = [];
+    let promptToSend = opts.message;
+
+    if (resumeSessionId) {
+      try {
+        const loaded = (await callRpc('session/load', { sessionId: resumeSessionId, cwd: opts.cwd, mcpServers: [] }, 25_000)) as {
+          models?: { currentModelId?: string; availableModels?: Array<{ modelId?: string; name?: string }> };
+        } | null;
+        sessionId = resumeSessionId;
+        resumedOriginal = true;
+        activeModelId = loaded?.models?.currentModelId;
+        availableModels = loaded?.models?.availableModels ?? [];
+      } catch (err) {
+        if (!allowFallback) {
+          throw new Error(`无法直连 Grok Build 原对话：${parseRpcErrorText(err)}`);
+        }
+        sessionId = '';
+        resumedOriginal = false;
+        fallbackReason = 'Grok Build 原会话暂无法通过 ACP 直接加载，已新建热交接会话继续对话';
+        promptToSend = buildHandoffPrompt('Grok Build', 'grok', resumeSessionId, sourceDetail?.session.title, opts.message);
+      }
+    }
+
+    if (!sessionId) {
+      const created = (await callRpc('session/new', { cwd: opts.cwd, mcpServers: [] }, 25_000)) as {
+        sessionId?: string;
+        models?: { currentModelId?: string; availableModels?: Array<{ modelId?: string; name?: string }> };
+      };
+      sessionId = created?.sessionId ?? '';
+      activeModelId = created?.models?.currentModelId;
+      availableModels = created?.models?.availableModels ?? [];
+    }
+    if (!sessionId) throw new Error('Grok Build ACP 未返回 sessionId');
+
+    // 只读/破局红队成员切换至 ACP ask 模式，从通道层锁住只读边界
+    if (opts.readOnlyMode) {
+      try {
+        await callRpc('session/set_mode', { sessionId, modeId: 'ask' }, 10_000);
+      } catch {
+        throw new Error('Grok Build ACP 未确认只读 ask 模式，已停止本次发送');
+      }
+    }
+
+    // 尝试匹配显式期望模型（优先遵循 Free 可用的默认/grok-4.7-medium/grok-4.6）
+    const desiredRaw = (opts.preferredModel || sourceDetail?.session.rawModel || '').trim();
+    if (desiredRaw && desiredRaw.toLowerCase() !== 'grok build') {
+      const desiredLow = desiredRaw.toLowerCase().replace(/\s+/g, '-');
+      const matched =
+        availableModels.find((m) => String(m.modelId ?? '').toLowerCase() === desiredLow) ??
+        availableModels.find((m) => String(m.modelId ?? '').toLowerCase() === `${desiredLow}-medium`) ??
+        availableModels.find((m) => String(m.modelId ?? '').toLowerCase().startsWith(desiredLow));
+      const targetModelId = matched?.modelId;
+      if (targetModelId && targetModelId !== activeModelId) {
+        try {
+          await callRpc('session/set_model', { sessionId, modelId: targetModelId }, 10_000);
+          activeModelId = targetModelId;
+        } catch {
+          // 若指定模型超出当前订阅档位，保留会话默认可用模型继续
+        }
+      }
+    }
+
+    opts.onProgress?.('accepted', `Grok Build ACP 已接单 (${sessionId.slice(0, 8)})`, {
+      targetSessionId: sessionId,
+    });
+
+    try {
+      await callRpc(
+        'session/prompt',
+        { sessionId, prompt: [{ type: 'text', text: promptToSend }] },
+        DEFAULT_TURN_TIMEOUT_MS
+      );
+    } catch (err) {
+      throw new Error(parseRpcErrorText(err));
+    }
+
+    const trimmedReply = fullText.trim();
+    const inlineErr = classifyGrokInlineErrorReply(trimmedReply, tools.length);
+    if (inlineErr) {
+      throw new Error(inlineErr.message);
+    }
+
+    const rawModel = activeModelId || sourceDetail?.session.rawModel || 'grok-4.7';
+    return {
+      tool: 'grok',
+      sessionId,
+      sourceSessionId: resumeSessionId,
+      resumedOriginal,
+      fallbackReason,
+      reply: trimmedReply || '（Grok Build 已完成回合）',
+      thoughts: thoughts.trim() || undefined,
+      tools: tools.length > 0 ? tools : undefined,
+      model: formatModelLabel(rawModel) ?? rawModel,
+      rawModel,
       durationMs: Date.now() - startTs,
     };
   } finally {

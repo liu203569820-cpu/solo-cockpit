@@ -1334,7 +1334,7 @@ test('T20: 工作室全链路实测闭环（并行交付/退回再验/旧版验�
     });
     assert.equal(bDelV2.status, 200);
 
-    // U2：迟到的 V1 通过回执 -> 只能归档，任务必须继续保持「第 2 版待审」，绝不提前完工！
+    // U2：HTTP 迟到的人审回执拒绝，不改变任务或写入审查意见。
     const lateApproveV1 = await fetch(`${url}/api/rooms/${rid}/studio/tasks/${tBackend.taskId}/review`, {
       method: 'POST',
       headers: hdrs,
@@ -1346,15 +1346,11 @@ test('T20: 工作室全链路实测闭环（并行交付/退回再验/旧版验�
         comment: '迟到的 V1 通过回执',
       }),
     });
-    assert.equal(lateApproveV1.status, 200);
-    const lateApproveJson = (await lateApproveV1.json()) as {
-      staleArchived: boolean;
-      task: { handoffRev: number; displayStatus: string; currentStep: string };
-    };
-    assert.equal(lateApproveJson.staleArchived, true);
-    assert.equal(lateApproveJson.task.handoffRev, 2);
-    assert.equal(lateApproveJson.task.displayStatus, 'review', '旧版验收迟到绝不能把第2版误标 DONE');
-    assert.equal(lateApproveJson.task.currentStep, 'integration_review');
+    assert.equal(lateApproveV1.status, 409);
+    const unchanged = hub.studio.getTask(tBackend.taskId)!;
+    assert.equal(unchanged.handoffRev, 2);
+    assert.equal(unchanged.currentStep, 'integration_review');
+    assert.equal(unchanged.reviews.length, 1);
 
     // 第三方正式验收后端 V2 通过 -> 单卡 DONE，但群内不提前发终报
     const okV2 = await fetch(`${url}/api/rooms/${rid}/studio/tasks/${tBackend.taskId}/review`, {
@@ -2258,12 +2254,12 @@ test('T23: DSH三层拒权分流、同会话切模A→B两次真实回执核对�
 
     // 验证 DSH 插件 /api/solo-cockpit/dsh-select-model 真实路由（同会话 A→B 切模，保留原权限，缺安全头 403）
     const selectCalls: Array<{ sessionId: string; provider: string; model: string }> = [];
-    let registeredHandler: ((req: unknown, res: unknown) => Promise<void>) | null = null;
+    let registeredHandler: ((req: unknown, res: unknown, peer: unknown) => Promise<void>) | null = null;
     let disposeEffect: (() => void) | undefined;
     dshPluginMod.apply(
       {
         webServer: {
-          register: (opts: { handler: (req: unknown, res: unknown) => Promise<void> }) => {
+          register: (opts: { handler: (req: unknown, res: unknown, peer: unknown) => Promise<void> }) => {
             registeredHandler = opts.handler;
             return () => {};
           },
@@ -2311,7 +2307,7 @@ test('T23: DSH三层拒权分流、同会话切模A→B两次真实回执核对�
             outText = payload ? String(payload) : '';
           },
         };
-        await registeredHandler!(req, res);
+        await registeredHandler!(req, res, { principal: { kind: 'owner' }, signal: new AbortController().signal });
         return { status, body: outText ? (JSON.parse(outText) as Record<string, unknown>) : {} };
       };
 

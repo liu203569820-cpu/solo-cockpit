@@ -1,12 +1,21 @@
 import { useEffect, useState } from 'react';
-import { CheckCircle2, Copy, FolderGit2, KeyRound, Laptop, Plus, Settings, Trash2, X } from 'lucide-react';
-import { fetchSettings, issueNodePairing, saveSettings, type PublicSettings } from '../core/api.js';
+import { CheckCircle2, Copy, FolderGit2, KeyRound, Laptop, Plus, RefreshCw, Settings, Trash2, X } from 'lucide-react';
+import {
+  fetchChatGptMcpConfig,
+  fetchSettings,
+  issueNodePairing,
+  rotateChatGptMcpSecret,
+  saveSettings,
+  type ChatGptMcpConfig,
+  type PublicSettings,
+} from '../core/api.js';
 import { useCockpitStore } from '../state/store.js';
 
 export function SettingsModal({ onRefreshSnapshot }: { onRefreshSnapshot: () => Promise<void> }) {
   const { settingsOpen, setSettingsOpen, nodes, pushToast } = useCockpitStore();
   const [tab, setTab] = useState<'nodes' | 'projects' | 'api'>('nodes');
   const [data, setData] = useState<PublicSettings | null>(null);
+  const [chatGptMcp, setChatGptMcp] = useState<ChatGptMcpConfig | null>(null);
 
   // 加新电脑向导
   const [newNodeId, setNewNodeId] = useState('pc-office');
@@ -33,6 +42,9 @@ export function SettingsModal({ onRefreshSnapshot }: { onRefreshSnapshot: () => 
         setBrainModel(res.brainModel);
         setWorkerApiModel(res.workerApiModel);
       })
+      .catch(() => {});
+    void fetchChatGptMcpConfig()
+      .then((res) => setChatGptMcp(res))
       .catch(() => {});
   }, [settingsOpen]);
 
@@ -218,6 +230,81 @@ export function SettingsModal({ onRefreshSnapshot }: { onRefreshSnapshot: () => 
                       : '未检测'}
                 </span>
               </div>
+
+              {/* ChatGPT 聊天模式（GPT-6.2 · Extra High）受限远程 MCP 端点 */}
+              {chatGptMcp && (
+                <div
+                  className="rounded-xl border px-3.5 py-3 space-y-2"
+                  style={{ background: 'var(--bg)', borderColor: 'rgba(16,163,127,0.38)' }}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <CheckCircle2 className="w-4 h-4 shrink-0" style={{ color: '#10a37f' }} />
+                      <div>
+                        <div className="font-medium">
+                          ChatGPT 聊天模式远程 MCP（{chatGptMcp.defaultModel} · {chatGptMcp.defaultReasoningEffort}）
+                        </div>
+                        <div className="text-[11px] mt-0.5" style={{ color: 'var(--muted)' }}>
+                          路径含访问令牌。持有链接且能连接此端点的人可以读取多个讨论室，并在轮到 ChatGPT 时发言。请妥善保存，泄露时重置令牌。
+                        </div>
+                      </div>
+                    </div>
+                    <span
+                      className="px-2.5 py-1 rounded-full text-[11px] shrink-0"
+                      style={{ background: 'rgba(16,163,127,0.16)', color: '#10a37f' }}
+                    >
+                      端点就绪
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <code
+                      className="flex-1 min-w-[200px] px-2.5 py-1.5 rounded-lg border text-[11px] truncate font-mono-cn"
+                      style={{ background: 'var(--panel)', borderColor: 'var(--border)', color: 'var(--text)' }}
+                    >
+                      {chatGptMcp.localUrl.replace(chatGptMcp.endpointPath, '/mcp/chatgpt/••••••••')}
+                    </code>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={async () => {
+                        try {
+                          await navigator.clipboard.writeText(chatGptMcp.endpointPath);
+                          pushToast('ok', '已复制包含访问令牌的 MCP 路径，请勿公开分享');
+                        } catch {
+                          pushToast('err', '复制失败，请检查浏览器剪贴板权限');
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-[11px] cursor-pointer hover:opacity-85"
+                      style={{ background: 'var(--panel)', borderColor: 'var(--border)', color: 'var(--text)' }}
+                    >
+                      <Copy className="w-3 h-3" />
+                      复制路径
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={async () => {
+                        setBusy(true);
+                        try {
+                          const next = await rotateChatGptMcpSecret();
+                          setChatGptMcp(next);
+                          pushToast('ok', '已轮换 ChatGPT MCP 路径令牌，旧链接已立即失效');
+                        } catch (err) {
+                          pushToast('err', err instanceof Error ? err.message : '轮换失败');
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-[11px] cursor-pointer hover:opacity-85 disabled:opacity-50"
+                      style={{ background: 'var(--panel)', borderColor: 'var(--border)', color: 'var(--muted)' }}
+                      title="重新生成随机路径令牌并立即作废旧地址"
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                      重置令牌
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {/* 当前已连入电脑列表 */}
               <div className="space-y-2">

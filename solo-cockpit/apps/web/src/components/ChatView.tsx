@@ -25,7 +25,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { ExternalChatMessage, ExternalChatToolItem, SessionDiffStats, SessionPlanState } from '@cockpit/contracts';
-import { MarkdownBody } from './MarkdownBody.js';
+import { MarkdownBody, type MarkdownMediaContext } from './MarkdownBody.js';
 import {
   createPathAttachment,
   formatAttachmentsBlock,
@@ -55,6 +55,7 @@ interface ChatViewProps {
   emptyTitle?: string;
   emptyDesc?: string;
   sessionMeta?: ChatSessionMeta;
+  mediaContext?: MarkdownMediaContext;
   plan?: SessionPlanState;
   onOpenArtifacts?: () => void;
   onSend: (text: string) => Promise<void>;
@@ -166,6 +167,7 @@ export function ChatView({
   emptyTitle,
   emptyDesc,
   sessionMeta,
+  mediaContext,
   plan,
   onOpenArtifacts,
   onSend,
@@ -485,7 +487,7 @@ export function ChatView({
 
                   {/* 干净正文（无厚重卡片外框） */}
                   <div className="text-[14px] leading-[1.75] break-words" style={{ color: 'var(--text)' }}>
-                    <MarkdownBody text={m.text} />
+                    <MarkdownBody text={m.text} mediaContext={mediaContext} extraImages={m.images} />
                   </div>
 
                   {/* 悬停轻显微操作：时间 / 复制 / 转发 */}

@@ -16,6 +16,13 @@ export const TOOL_BADGE_META: Record<ExternalToolKind, ToolBadgeMeta> = {
     bg: 'rgba(45, 164, 78, 0.13)',
     border: 'rgba(45, 164, 78, 0.52)',
   },
+  chatgpt: {
+    short: 'ChatGPT',
+    label: 'ChatGPT 聊天',
+    color: '#10a37f',
+    bg: 'rgba(16, 163, 127, 0.14)',
+    border: 'rgba(16, 163, 127, 0.55)',
+  },
   antigravity: {
     short: 'Anti',
     label: 'Antigravity',
@@ -29,6 +36,13 @@ export const TOOL_BADGE_META: Record<ExternalToolKind, ToolBadgeMeta> = {
     color: '#ec4899',
     bg: 'rgba(236, 72, 153, 0.14)',
     border: 'rgba(236, 72, 153, 0.55)',
+  },
+  grok: {
+    short: 'Grok',
+    label: 'Grok Build',
+    color: '#f97316',
+    bg: 'rgba(249, 115, 22, 0.15)',
+    border: 'rgba(249, 115, 22, 0.58)',
   },
   dsh: {
     short: 'DSH',

@@ -3,7 +3,7 @@
  *
  * 设计铁律：
  * 1. 极薄壳架构：大屏本体留在 solo-cockpit/apps/web/dist，改动一次、独立版与内置版同步生效；
- * 2. 安全零降级：所有路由均强制经过 DSH 宿主 connection.requestRejection(req) 认证，
+ * 2. 所有路由均强制检查 DSH 宿主认证（旧版 requestRejection 或新版已认证的 owner Peer），
  *    写操作额外校验自定义头 x-solo-cockpit-workbench: 1 防止跨站 CSRF；
  * 3. 权限物理隔离：桌面桥接令牌 desktopBridgeToken 仅由本插件服务端经 127.0.0.1 附加，
  *    绝不泄露给前端 JS，也绝不暴露给大模型 MCP 通道；
@@ -13,7 +13,7 @@ import http from 'node:http';
 import https from 'node:https';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync, appendFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync, appendFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { extname, join, resolve } from 'node:path';
 import zlib from 'node:zlib';
@@ -72,6 +72,66 @@ export const name = 'solo-cockpit-workbench';
 export const inject = ['webServer', 'agents', 'agentPresets', 'agentDefaultModel'];
 
 const BASE_PATH = '/api/solo-cockpit';
+const DSH_DEFAULT_WORKSPACE_DIR = join(homedir(), 'Documents', 'deepseek-harness', 'default-workspace');
+export const COCKPIT_DSH_WORKSPACE_TITLE = '联调工作台会话';
+export const COCKPIT_DSH_WORKSPACE_DIR = join(homedir(), 'Documents', 'deepseek-harness', COCKPIT_DSH_WORKSPACE_TITLE);
+
+function normalizeFsPathKey(p) {
+  return resolve(String(p || '')).replace(/[\\/]+$/, '').toLowerCase();
+}
+
+/**
+ * 统一解析联调工作台创建 DSH 会话时的目标工作区目录：
+ * - 未传 cwd 或传入 DSH 系统默认工作区（default-workspace）时，一律隔离到专属项目目录「联调工作台会话」；
+ * - 若显式指定了用户自己的具体项目目录，保持原项目目录不变。
+ */
+export function resolveCockpitDshWorkspaceTarget(rawCwd) {
+  const trimmed = String(rawCwd || '').trim();
+  const isSystemDefault = !trimmed || normalizeFsPathKey(trimmed) === normalizeFsPathKey(DSH_DEFAULT_WORKSPACE_DIR);
+  const targetDir = isSystemDefault ? COCKPIT_DSH_WORKSPACE_DIR : resolve(trimmed);
+  const isDedicatedCockpit = normalizeFsPathKey(targetDir) === normalizeFsPathKey(COCKPIT_DSH_WORKSPACE_DIR);
+  return {
+    path: targetDir,
+    title: isDedicatedCockpit ? COCKPIT_DSH_WORKSPACE_TITLE : undefined,
+    isDedicatedCockpit,
+  };
+}
+
+/**
+ * 通过 DSH 官方 workspaceRegistry.create(path, title?) 幂等创建或复用目标工作区：
+ * - 绝不回退 workspaces[0]（防止把联调会话误塞进「默认工作区」）。
+ */
+export async function ensureDshWorkspaceForCwd(workspaceRegistry, rawCwd, onLog) {
+  const target = resolveCockpitDshWorkspaceTarget(rawCwd);
+  mkdirSync(target.path, { recursive: true });
+  let canonicalPath = target.path;
+  try {
+    canonicalPath = realpathSync(target.path);
+  } catch {
+    canonicalPath = resolve(target.path);
+  }
+  const canonicalKey = normalizeFsPathKey(canonicalPath);
+  if (!workspaceRegistry) {
+    return { workspace: undefined, cwd: canonicalPath, title: target.title };
+  }
+  let ws;
+  try {
+    if (typeof workspaceRegistry.resolveByPath === 'function') {
+      ws = workspaceRegistry.resolveByPath(canonicalPath);
+    }
+    if (!ws && typeof workspaceRegistry.list === 'function') {
+      const list = workspaceRegistry.list() || [];
+      ws = list.find((w) => w?.path && normalizeFsPathKey(w.path) === canonicalKey);
+    }
+    if (!ws && typeof workspaceRegistry.create === 'function') {
+      ws = await workspaceRegistry.create(canonicalPath, target.title);
+      onLog?.(`已通过 workspaceRegistry 注册联调专属工作区: ${ws?.title || target.title || canonicalPath} (${ws?.path || canonicalPath})`);
+    }
+  } catch (err) {
+    onLog?.(`workspaceRegistry 匹配/创建工作区失败 (${canonicalPath}): ${err instanceof Error ? err.message : String(err)}`);
+  }
+  return { workspace: ws, cwd: ws?.path || canonicalPath, title: ws?.title || target.title };
+}
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
@@ -803,6 +863,18 @@ export async function driveDshHostSummary({ roomUrl, headers, hostRunId, session
   if (result.ok || result.status === 400 || result.status === 409 || result.status === 422) request.completed = true;
 }
 
+// DSH 0.2 checks the request here. DSH 0.3 admits a live owner via the required webServer route.
+function workbenchRejection(ctx, req, peer) {
+  const connection = typeof ctx.get === 'function' ? ctx.get('connection') : ctx.connection;
+  if (typeof connection?.requestRejection === 'function') {
+    const rejection = connection.requestRejection(req);
+    if (rejection !== undefined || peer === undefined) return rejection;
+  }
+  if (peer === undefined) return 503;
+  if (peer?.signal?.aborted !== false) return 401;
+  if (peer.principal?.kind !== 'owner') return 403;
+}
+
 export function apply(ctx, config = {}) {
   const webServer = ctx.webServer;
   if (!webServer || typeof webServer.register !== 'function') {
@@ -884,14 +956,21 @@ export function apply(ctx, config = {}) {
     const p = getMasterBrainMetaPath();
     if (existsSync(p)) {
       try {
-        return JSON.parse(readFileSync(p, 'utf8'));
+        const parsed = JSON.parse(readFileSync(p, 'utf8'));
+        const resolved = resolveCockpitDshWorkspaceTarget(parsed?.cwd);
+        return {
+          ...parsed,
+          sessionId: parsed?.sessionId || 'session-solo-cockpit-master-brain',
+          cwd: resolved.path,
+          model: parsed?.model || 'deepseek-flash',
+        };
       } catch {
         // ignore
       }
     }
     return {
       sessionId: 'session-solo-cockpit-master-brain',
-      cwd: join(homedir(), 'Documents', 'deepseek-harness', 'default-workspace'),
+      cwd: COCKPIT_DSH_WORKSPACE_DIR,
       model: 'deepseek-flash',
     };
   };
@@ -946,17 +1025,22 @@ export function apply(ctx, config = {}) {
     }
 
     let targetSessionId = sessionId;
-    let targetCwd = cwd || join(homedir(), 'Documents', 'deepseek-harness', 'default-workspace');
+    let targetCwd = resolveCockpitDshWorkspaceTarget(cwd).path;
     if (isMasterBrain) {
       const meta = loadMasterBrainMeta();
       targetSessionId = meta.sessionId;
-      targetCwd = meta.cwd || targetCwd;
+      targetCwd = resolveCockpitDshWorkspaceTarget(meta.cwd || targetCwd).path;
       saveMasterBrainMeta({ sessionId: targetSessionId, cwd: targetCwd, model });
     }
     if (!targetSessionId) {
       targetSessionId = `session-${crypto.randomUUID()}`;
     }
-    if (!preserveSessionSelection) mkdirSync(targetCwd, { recursive: true });
+    let resolvedWorkspace;
+    if (!preserveSessionSelection) {
+      const ensured = await ensureDshWorkspaceForCwd(workspaceRegistry, targetCwd, writePluginLog);
+      resolvedWorkspace = ensured.workspace;
+      targetCwd = ensured.cwd;
+    }
 
     // 选择可用的预设（优先 hermes-governed，若不可用退回 standard）
     let chosenPreset = 'hermes-governed';
@@ -1018,18 +1102,25 @@ export function apply(ctx, config = {}) {
                   title: '🧠 主脑总指挥 (DeepSeek Flash)',
                   source: { kind: 'user' },
                 });
+              } else if (targetSessionId.startsWith('session-cockpit-brain-')) {
+                const roomTag = targetSessionId.replace(/^session-cockpit-brain-/, '').replace(/-r[a-z0-9]+$/, '');
+                liveAgent.session?.append?.('session/title', {
+                  title: `🧠 群主脑 · ${roomTag}`,
+                  source: { kind: 'user' },
+                });
               }
             } catch {
               // ignore optional metadata append
             }
             try {
-              const workspaces = workspaceRegistry?.list?.() || [];
-              const ws = workspaces.find((w) => w.path?.toLowerCase() === targetCwd.toLowerCase()) || workspaces[0];
+              const ws =
+                resolvedWorkspace ||
+                (await ensureDshWorkspaceForCwd(workspaceRegistry, targetCwd, writePluginLog)).workspace;
               if (ws && typeof ws.attachSession === 'function') {
                 await ws.attachSession(targetSessionId);
               }
-            } catch {
-              // ignore optional workspace attach
+            } catch (attachErr) {
+              writePluginLog(`workspace attachSession skipped (${targetSessionId}): ${attachErr instanceof Error ? attachErr.message : String(attachErr)}`);
             }
           }
         } catch (createErr) {
@@ -1501,6 +1592,7 @@ export function apply(ctx, config = {}) {
             await ensureAndPromptDshSession({
               isMasterBrain: false,
               sessionId: targetSid,
+              cwd: COCKPIT_DSH_WORKSPACE_DIR,
               message: activeReq.prompt,
             });
           }
@@ -1512,6 +1604,7 @@ export function apply(ctx, config = {}) {
             await ensureAndPromptDshSession({
               isMasterBrain: false,
               sessionId: targetSid,
+              cwd: COCKPIT_DSH_WORKSPACE_DIR,
               message: activeReq.prompt,
             });
             receipt = await pollBrainReceipt(targetSid);
@@ -1572,19 +1665,18 @@ export function apply(ctx, config = {}) {
     const dispose = webServer.register({
       kind: 'prefix',
       path: BASE_PATH,
-      handler: async (req, res) => {
+      auth: 'required',
+      handler: async (req, res, peer) => {
         try {
           // 1. 强制复用 DeepSeek Harness 宿主认证（未登录或非法 Host/Origin 一律拒绝）
-          const connection = typeof ctx.get === 'function' ? ctx.get('connection') : undefined;
-          if (typeof connection?.requestRejection === 'function') {
-            const rejection = connection.requestRejection(req);
-            if (rejection !== undefined) {
-              sendJson(res, rejection, {
-                ok: false,
-                error: rejection === 401 ? '请先登录 DeepSeek Harness' : '宿主拒绝此 Host 或跨站请求',
-              });
-              return;
-            }
+          const rejection = workbenchRejection(ctx, req, peer);
+          if (rejection !== undefined) {
+            sendJson(res, rejection, {
+              ok: false,
+              error: rejection === 401 ? '请先登录 DeepSeek Harness'
+                : rejection === 503 ? '宿主认证不可用' : '宿主拒绝当前身份、Host 或跨站请求',
+            });
+            return;
           }
 
           const method = String(req.method || 'GET').toUpperCase();
@@ -1741,12 +1833,15 @@ export function apply(ctx, config = {}) {
       void pollAndDriveDshRooms();
       void pollAndDriveBrainRequests();
     }, 2500);
-    setTimeout(() => {
+    const startupTimer = setTimeout(() => {
+      const wsReg = typeof ctx.get === 'function' ? ctx.get('workspaceRegistry') : undefined;
+      void ensureDshWorkspaceForCwd(wsReg, COCKPIT_DSH_WORKSPACE_DIR, writePluginLog);
       void pollAndDriveDshRooms();
       void pollAndDriveBrainRequests();
     }, 800);
     ctx.logger?.(name)?.info?.(`solo-cockpit 内置工作台已挂载 (${BASE_PATH}, root=${cockpitRoot})`);
     return () => {
+      clearTimeout(startupTimer);
       clearInterval(relayTimer);
       if (typeof dispose === 'function') dispose();
     };

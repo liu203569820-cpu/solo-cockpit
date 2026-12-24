@@ -329,6 +329,22 @@ export interface BudgetSummary {
 export type DialogueSignal = 'AGREE' | 'ASK_PEER' | 'ESCALATE';
 export type RoomPlaybook = 'api_contract' | 'coder_reviewer' | 'roundtable';
 
+/** 群聊成员战术角色（5 大专业角色 + 自由讨论） */
+export type RoomTacticalRoleId =
+  | 'red_team'
+  | 'builder'
+  | 'ux_designer'
+  | 'reviewer'
+  | 'integrator'
+  | 'general';
+
+/** 一键建群阵型模板 */
+export type RoomSquadPresetId =
+  | 'breakthrough_debate'
+  | 'dev_triangle'
+  | 'fast_review'
+  | 'free_chat';
+
 export type ChannelErrorCode =
   | 'BRIDGE_OFFLINE'
   | 'WB_AUTH_REQUIRED'
@@ -398,6 +414,10 @@ export interface RoomParticipant {
   nodeId: string;
   profileId: string;
   roleLabel: string;
+  /** 战术角色（破局红队 / 硬核主程 / 体验与视觉 / 铁面验收官 / 全局整合手 / 自由讨论） */
+  tacticalRole?: RoomTacticalRoleId;
+  /** 可选角色自定义补充说明 */
+  roleBrief?: string;
   /** 本群固定编号（1, 2, 3...），展示为 ① Codex｜主持 / ② Anti / ③ DSH，本群内永不变更 */
   seatNumber?: number;
   /** 成员是否在线（掉线绝不缩小共识分母，不改 memberVer） */
@@ -450,6 +470,8 @@ export interface RoomRecord {
   topic: string;
   question: string;
   playbook: RoomPlaybook;
+  /** 建群时选择的一键阵型模板（可选） */
+  squadPreset?: RoomSquadPresetId;
   artifactRevision: string;
   participants: RoomParticipant[];
   currentRound: number;
@@ -497,7 +519,72 @@ export interface RoomRecord {
   /** 最近撤票关联原话引用（便于群顶直接跳转原话） */
   statusLinkTurnId?: string;
   statusLinkShortId?: string;
+  /** 独立「待你取舍 / 拍板」板块的结构化决策单列表（由 DSH 主脑提炼或止损升级生成，供人类直接点选裁决） */
+  decisions?: RoomDecisionCard[];
   revision: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type RoomDecisionDoorType = 'one_way' | 'two_way';
+
+export interface RoomDecisionOption {
+  id: string;
+  label: string;
+  summary?: string;
+  pros?: string;
+  cons?: string;
+  /** 可选：成本/工作量档位（如「低代价」「中代价·改3文件」） */
+  effort?: string;
+  reversibility?: string;
+  /** 可选：方案完整度或定位（如「9/10」「最小试点」） */
+  completeness?: string;
+  /** 可选：群内支持该路线的角色/席位（如「🔥破局红队」「⚙️硬核主程」） */
+  supporters?: string;
+  recommended?: boolean;
+}
+
+export type RoomDecisionAction = 'opinion' | 'discuss' | 'decide' | 'execute' | 'dismiss';
+
+export interface RoomDecisionInput {
+  action: RoomDecisionAction;
+  expectedVersion: number;
+  confirmed?: boolean;
+  optionId?: string;
+  customDecisionText?: string;
+}
+
+export interface RoomDecisionCard {
+  version: number;
+  proposalVersion?: number;
+  taskRevision?: number;
+  lastAction?: RoomDecisionAction;
+  brainRequestId?: string;
+  opinions?: Array<{ version: number; actorId: string; ts: number; text?: string; optionId?: string; label?: string }>;
+  decisionId: string;
+  roomId: string;
+  taskId?: string;
+  source: 'dsh_brain' | 'stop_loss' | 'discussion_escalate';
+  /** 贝索斯门型分级：one_way=不可逆高后果（慎选），two_way=可回滚低摩擦（快选） */
+  doorType?: RoomDecisionDoorType;
+  /** 若为单向门，一句话点明不可逆后果或最坏代价 */
+  irreversibleNote?: string;
+  title: string;
+  /** 大白话 ELI10 背景：1~2 句说清正在纠结什么、不选会卡住什么 */
+  summary: string;
+  options: RoomDecisionOption[];
+  recommendedOptionId?: string;
+  recommendationReason?: string;
+  /** 按推荐项执行后的「一句话净结果（Net）」 */
+  netOutcome?: string;
+  status: 'open' | 'decided' | 'dismissed';
+  chosenOptionId?: string;
+  chosenLabel?: string;
+  customDecisionText?: string;
+  decidedBy?: string;
+  decidedAt?: number;
+  createdBy: string;
+  sourceRequestId?: string;
   createdAt: number;
   updatedAt: number;
 }
@@ -1420,7 +1507,7 @@ export interface StudioPreflightReport {
   checkedAt: number;
 }
 
-export type RoomBrainTriggerKind = 'human_chat' | 'watchdog_stall' | 'stop_loss_mediate';
+export type RoomBrainTriggerKind = 'human_chat' | 'decision_execute' | 'decision_summary' | 'watchdog_stall' | 'stop_loss_mediate';
 export type RoomBrainRequestStatus = 'pending' | 'claimed' | 'completed' | 'failed' | 'cancelled';
 
 export interface RoomBrainActionReceipt {
@@ -1659,8 +1746,8 @@ export interface SnapshotResponse {
   recentEvents: EventRecord[];
 }
 
-/** 跨电脑真实 AI 工具会话聚合类型（DSH / Codex / Antigravity / WorkBuddy / Claude Code / OpenCode） */
-export type ExternalToolKind = 'dsh' | 'codex' | 'antigravity' | 'workbuddy' | 'claude' | 'opencode';
+/** 跨电脑真实 AI 工具会话聚合类型（DSH / Codex / ChatGPT 聊天 / Antigravity / WorkBuddy / Grok Build / Claude Code / OpenCode） */
+export type ExternalToolKind = 'dsh' | 'codex' | 'chatgpt' | 'antigravity' | 'workbuddy' | 'grok' | 'claude' | 'opencode';
 
 export interface SessionDiffStats {
   files: number;
@@ -1721,6 +1808,13 @@ export interface SessionPlanState {
   planArtifacts?: Array<{ name: string; path: string }>;
 }
 
+export interface ExternalChatImageItem {
+  path: string;
+  label?: string;
+  source: 'image_gen' | 'image_view' | 'markdown_link';
+  prompt?: string;
+}
+
 export interface ExternalChatMessage {
   id: string;
   role: 'user' | 'assistant' | 'system';
@@ -1730,6 +1824,8 @@ export interface ExternalChatMessage {
   text: string;
   thoughts?: string;
   tools?: ExternalChatToolItem[];
+  /** 本条消息关联生成的本地图片（如 Codex 原生 ImageGen / ImageView 产物），由前端经受鉴权图片端点安全直出 */
+  images?: ExternalChatImageItem[];
   ts: number;
 }
 

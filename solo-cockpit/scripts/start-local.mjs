@@ -84,6 +84,7 @@ if (await isHubAlive()) {
 // 2. 启动 Hub + 本机 Node Runner
 const hub = spawn(process.execPath, [join(root, 'apps', 'hub', 'dist', 'index.js')], {
   cwd: root,
+  windowsHide: localOnly && !shouldOpen,
   stdio: 'inherit',
   env: { ...process.env, COCKPIT_PORT: String(port), COCKPIT_DATA_DIR: dataDir },
 });
@@ -121,6 +122,7 @@ function spawnRunner() {
   if (shuttingDown) return;
   const child = spawn(process.execPath, [join(root, 'apps', 'node-runner', 'dist', 'index.js')], {
     cwd: root,
+    windowsHide: localOnly && !shouldOpen,
     stdio: 'inherit',
     env: {
       ...process.env,

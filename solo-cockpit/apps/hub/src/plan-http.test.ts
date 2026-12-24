@@ -126,7 +126,7 @@ async function fixture(t: TestContext) {
   }
   async function review(task: StudioTaskRecord, verdict: 'approved' | 'rejected') {
     return request(taskPath(task) + '/review', {
-      handoffRev: current(task).handoffRev, reviewerRunId: reviewer, reviewerLabel: 'Reviewer', verdict,
+      handoffRev: current(task).handoffRev, expectedTaskRevision: current(task).revision, reviewerRunId: reviewer, reviewerLabel: 'Reviewer', verdict,
       ...(verdict === 'rejected' ? { reproSteps: 'The delivered output does not meet the task acceptance criteria' } : {}),
     });
   }

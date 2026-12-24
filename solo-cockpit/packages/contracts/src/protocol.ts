@@ -159,6 +159,7 @@ export type HubToNodeMsg =
         | 'sessions.list'
         | 'sessions.read'
         | 'sessions.artifact'
+        | 'sessions.image'
         | 'sessions.send'
         | 'sessions.reconcile'
         | 'codex.restartDesktop'
@@ -347,12 +348,12 @@ export const TOOL_CORE_DEFINITIONS = [
   },
   {
     name: 'list_all_sessions',
-    description: '列出在线电脑上最近活跃和归属项目的真实 AI 会话（支持 Codex / Antigravity / WorkBuddy / DSH / Claude / OpenCode，0 Token；默认返回最核心的 12 条及项目汇总，避免刷屏）',
+    description: '列出在线电脑上最近活跃和归属项目的真实 AI 会话（支持 Codex / Antigravity / WorkBuddy / Grok Build / DSH / Claude / OpenCode，0 Token；默认返回最核心的 12 条及项目汇总，避免刷屏）',
     parameters: {
       type: 'object',
       properties: {
         nodeId: { type: 'string', description: '可选，只看某台电脑' },
-        tool: { type: 'string', enum: ['dsh', 'codex', 'antigravity', 'workbuddy', 'claude', 'opencode'], description: '可选，按工具筛选' },
+        tool: { type: 'string', enum: ['dsh', 'codex', 'antigravity', 'workbuddy', 'grok', 'claude', 'opencode'], description: '可选，按工具筛选' },
         limit: { type: 'integer', minimum: 1, maximum: 50, description: '可选，返回条数上限（默认 12）' },
         includeAll: { type: 'boolean', description: '可选，设为 true 才包含更早历史和测试记录（默认 false）' },
       },
@@ -377,7 +378,7 @@ export const TOOL_CORE_DEFINITIONS = [
             required: ['nodeId', 'tool'],
             properties: {
               nodeId: { type: 'string', description: '所在电脑节点 ID（如 local-win11）' },
-              tool: { type: 'string', enum: ['codex', 'antigravity', 'workbuddy', 'claude', 'opencode', 'dsh'], description: 'AI 工具类型' },
+              tool: { type: 'string', enum: ['codex', 'antigravity', 'workbuddy', 'grok', 'claude', 'opencode', 'dsh'], description: 'AI 工具类型' },
               sessionId: { type: 'string', description: '可选，传入已有真实会话 ID 即可带原上下文进群；留空则新开临时会话' },
               cwd: { type: 'string', description: '可选，工作目录' },
               roleLabel: { type: 'string', description: '群内昵称/角色名，如「示例项目·Codex」「联调·Antigravity」「文档·WorkBuddy」' },
@@ -401,7 +402,7 @@ export const TOOL_CORE_DEFINITIONS = [
       required: ['nodeId', 'tool', 'sessionId'],
       properties: {
         nodeId: { type: 'string' },
-        tool: { type: 'string', enum: ['dsh', 'codex', 'antigravity', 'workbuddy', 'claude', 'opencode'] },
+        tool: { type: 'string', enum: ['dsh', 'codex', 'antigravity', 'workbuddy', 'grok', 'claude', 'opencode'] },
         sessionId: { type: 'string' },
         limit: { type: 'integer', minimum: 5, maximum: 100, description: '返回最近多少条消息（默认 30）' },
       },
@@ -409,13 +410,13 @@ export const TOOL_CORE_DEFINITIONS = [
   },
   {
     name: 'send_message_to_session',
-    description: '向指定电脑上的任意 AI 会话（Codex / Antigravity / WorkBuddy / Claude Code / OpenCode / DeepSeek Harness）发送消息继续对话或新建会话，并返回 AI 回复',
+    description: '向指定电脑上的任意 AI 会话（Codex / Antigravity / WorkBuddy / Grok Build / Claude Code / OpenCode / DeepSeek Harness）发送消息继续对话或新建会话，并返回 AI 回复',
     parameters: {
       type: 'object',
       required: ['nodeId', 'tool', 'message'],
       properties: {
         nodeId: { type: 'string' },
-        tool: { type: 'string', enum: ['dsh', 'codex', 'antigravity', 'workbuddy', 'claude', 'opencode'] },
+        tool: { type: 'string', enum: ['dsh', 'codex', 'antigravity', 'workbuddy', 'grok', 'claude', 'opencode'] },
         sessionId: { type: 'string', description: '留空则新建一个该工具的新会话' },
         cwd: { type: 'string', description: '可选，工作目录路径' },
         message: { type: 'string', description: '要发送给该 AI 的具体指令或消息' },
@@ -430,10 +431,10 @@ export const TOOL_CORE_DEFINITIONS = [
       required: ['fromNodeId', 'fromTool', 'fromSessionId', 'toNodeId', 'toTool'],
       properties: {
         fromNodeId: { type: 'string' },
-        fromTool: { type: 'string', enum: ['dsh', 'codex', 'antigravity', 'workbuddy', 'claude', 'opencode'] },
+        fromTool: { type: 'string', enum: ['dsh', 'codex', 'antigravity', 'workbuddy', 'grok', 'claude', 'opencode'] },
         fromSessionId: { type: 'string' },
         toNodeId: { type: 'string' },
-        toTool: { type: 'string', enum: ['dsh', 'codex', 'antigravity', 'workbuddy', 'claude', 'opencode'] },
+        toTool: { type: 'string', enum: ['dsh', 'codex', 'antigravity', 'workbuddy', 'grok', 'claude', 'opencode'] },
         toSessionId: { type: 'string', description: '留空则在目标工具新建会话接收' },
         instruction: { type: 'string', description: '可选，附带给目标 AI 的处理要求' },
       },

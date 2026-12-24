@@ -56,7 +56,7 @@ test('browser room chat binds the native target before one submission, even if t
       method: 'POST', url: '/api/solo-cockpit/dsh-chat', headers: { 'x-solo-cockpit-workbench': '1' },
     });
     const res = { writeHead: (status) => { res.status = status; }, end() {} };
-    await handler(req, res);
+    await handler(req, res, { principal: { kind: 'owner' }, signal: new AbortController().signal });
     return res.status;
   };
 

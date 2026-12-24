@@ -1,6 +1,8 @@
 import { useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
   Check,
   FileCode2,
   FileText,
@@ -14,7 +16,23 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import type { ExternalSessionSummary, ExternalToolKind, NodeRecord, SessionArtifactItem } from '@cockpit/contracts';
+import type {
+  ExternalSessionSummary,
+  ExternalToolKind,
+  NodeRecord,
+  RoomSquadPresetId,
+  RoomTacticalRoleId,
+  SessionArtifactItem,
+} from '@cockpit/contracts';
+import {
+  SQUAD_PRESET_LIST,
+  SQUAD_PRESETS,
+  TACTICAL_ROLE_LIST,
+  TACTICAL_ROLES,
+  assignRolesForSquadPreset,
+  getTacticalRoleMeta,
+  inferDefaultTacticalRole,
+} from '@cockpit/contracts/room-roles';
 import { ToolBadge } from './ToolBadge.js';
 import {
   createPathAttachment,
@@ -28,6 +46,7 @@ const TOOL_OPTIONS: Array<{ id: ExternalToolKind; label: string; desc: string }>
   { id: 'codex', label: 'Codex', desc: '本机 Codex 引擎（自动选默认模型）' },
   { id: 'antigravity', label: 'Antigravity (Anti)', desc: '本机 Antigravity 引擎（复用统一登录态）' },
   { id: 'workbuddy', label: 'WorkBuddy (WB)', desc: '本机腾讯 WorkBuddy 引擎（内置 CLI）' },
+  { id: 'grok', label: 'Grok Build (ACP)', desc: '本机 Grok Build / Cursor Agent 引擎（推荐破局红队）' },
   { id: 'claude', label: 'Claude Code', desc: '本机 Claude Code 引擎' },
   { id: 'opencode', label: 'OpenCode', desc: '本机 OpenCode 引擎' },
 ];
@@ -338,6 +357,7 @@ export function ForwardModal({
                 <option value="new:codex">➕ [Codex] 新建 Codex 会话</option>
                 <option value="new:antigravity">➕ [Anti] 新建 Antigravity 会话</option>
                 <option value="new:workbuddy">➕ [WB] 新建 WorkBuddy 会话</option>
+                <option value="new:grok">➕ [Grok] 新建 Grok Build 会话</option>
                 <option value="new:claude">➕ [Claude] 新建 Claude Code 会话</option>
                 <option value="new:opencode">➕ [OpenCode] 新建 OpenCode 会话</option>
               </optgroup>
@@ -564,6 +584,7 @@ export function SimpleDualChatModal({
       { profileId: 'codex-app-server', label: 'Codex' },
       { profileId: 'antigravity-acp', label: 'Antigravity (Anti)' },
       { profileId: 'workbuddy-headless', label: 'WorkBuddy (WB)' },
+      { profileId: 'grok-build-acp', label: 'Grok Build (ACP)' },
       { profileId: 'claude-headless', label: 'Claude Code' },
       { profileId: 'opencode-acp', label: 'OpenCode' },
       { profileId: 'mock-harness', label: '模拟引擎 (0 Token)' },
@@ -574,6 +595,7 @@ export function SimpleDualChatModal({
     if (pid.includes('codex')) return `Codex (${side})`;
     if (pid.includes('antigravity') || pid.includes('agy')) return `Anti (${side})`;
     if (pid.includes('workbuddy')) return `WB (${side})`;
+    if (pid.includes('grok') || pid.includes('cursor')) return `Grok (${side})`;
     if (pid.includes('claude')) return `Claude (${side})`;
     if (pid.includes('opencode')) return `OpenCode (${side})`;
     return `AI ${side}`;
@@ -732,6 +754,8 @@ export interface GroupMemberDraft {
   cwd?: string;
   sessionTitle?: string;
   roleLabel: string;
+  tacticalRole?: RoomTacticalRoleId;
+  roleBrief?: string;
   model?: string;
   reasoningEffort?: string;
   writerLocked?: boolean;
@@ -741,8 +765,10 @@ export interface GroupMemberDraft {
 
 const TOOL_DOT: Record<ExternalToolKind, { short: string; color: string }> = {
   codex: { short: 'Codex', color: '#3fb950' },
+  chatgpt: { short: 'ChatGPT', color: '#10a37f' },
   antigravity: { short: 'Anti', color: '#06b6d4' },
   workbuddy: { short: 'WB', color: '#ec4899' },
+  grok: { short: 'Grok', color: '#f97316' },
   dsh: { short: 'DSH', color: '#a371f7' },
   claude: { short: 'Claude', color: '#f0a020' },
   opencode: { short: 'OpenCode', color: '#58a6ff' },
@@ -762,6 +788,7 @@ export function CreateGroupChatModal({
   initialDraft?: {
     sourceRoomId?: string;
     topic?: string;
+    squadPreset?: RoomSquadPresetId;
     maxRounds?: number;
     members?: GroupMemberDraft[];
   } | null;
@@ -769,6 +796,7 @@ export function CreateGroupChatModal({
   onRefreshSessions?: () => Promise<void>;
   onCreate: (opts: {
     topic: string;
+    squadPreset?: RoomSquadPresetId;
     maxRounds: number;
     allowFallback: boolean;
     members: Array<{
@@ -778,6 +806,8 @@ export function CreateGroupChatModal({
       cwd?: string;
       sessionTitle?: string;
       roleLabel: string;
+      tacticalRole?: RoomTacticalRoleId;
+      roleBrief?: string;
       model?: string;
       reasoningEffort?: string;
     }>;
@@ -787,7 +817,10 @@ export function CreateGroupChatModal({
   const defaultNode = online[0]?.nodeId ?? nodes[0]?.nodeId ?? 'local-win11';
 
   const [topic, setTopic] = useState(initialDraft?.topic ?? '');
-  const [maxRounds, setMaxRounds] = useState(initialDraft?.maxRounds ?? 3);
+  const [squadPreset, setSquadPreset] = useState<RoomSquadPresetId>(
+    initialDraft?.squadPreset ?? (initialDraft?.sourceRoomId ? 'free_chat' : 'breakthrough_debate')
+  );
+  const [maxRounds, setMaxRounds] = useState(initialDraft?.maxRounds ?? 10);
   const [allowFallback, setAllowFallback] = useState(true);
   const [members, setMembers] = useState<GroupMemberDraft[]>(initialDraft?.members ?? []);
   const [tab, setTab] = useState<'existing' | 'new'>('existing');
@@ -824,7 +857,28 @@ export function CreateGroupChatModal({
   const [newNodeId, setNewNodeId] = useState(defaultNode);
   const [newTool, setNewTool] = useState<ExternalToolKind>('codex');
   const [newRoleLabel, setNewRoleLabel] = useState('');
+  const [newTacticalRole, setNewTacticalRole] = useState<RoomTacticalRoleId | 'auto'>('auto');
   const [busy, setBusy] = useState(false);
+
+  const applySquadPreset = (presetId: RoomSquadPresetId) => {
+    setSquadPreset(presetId);
+    setMembers((prev) => assignRolesForSquadPreset(prev, presetId));
+  };
+
+  const moveMember = (idx: number, dir: -1 | 1) => {
+    setMembers((prev) => {
+      const target = idx + dir;
+      if (target < 0 || target >= prev.length) return prev;
+      const next = [...prev];
+      const [item] = next.splice(idx, 1);
+      next.splice(target, 0, item!);
+      return next;
+    });
+  };
+
+  const updateMemberRole = (id: string, tacticalRole: RoomTacticalRoleId) => {
+    setMembers((prev) => prev.map((m) => (m.id === id ? { ...m, tacticalRole } : m)));
+  };
 
   const selectableSessions = useMemo(() => {
     const query = q.trim().toLowerCase();
@@ -850,6 +904,12 @@ export function CreateGroupChatModal({
     if (members.length >= 5) return;
     const prefix = s.projectName ? `${s.projectName} · ` : '';
     const shortTitle = s.title.length > 14 ? `${s.title.slice(0, 14)}…` : s.title;
+    const assignedRole = inferDefaultTacticalRole({
+      tool: s.tool,
+      model: s.model,
+      preset: squadPreset,
+      existingRoles: members.map((m) => m.tacticalRole),
+    });
     setMembers((prev) => [
       ...prev,
       {
@@ -860,6 +920,7 @@ export function CreateGroupChatModal({
         cwd: s.cwd,
         sessionTitle: s.title,
         roleLabel: `${prefix}${shortTitle}`,
+        tacticalRole: assignedRole,
         model: s.model,
         reasoningEffort: s.reasoningEffort,
         writerLocked: s.writerLocked,
@@ -869,9 +930,58 @@ export function CreateGroupChatModal({
     ]);
   };
 
+  const toggleQuickChatGpt = () => {
+    const existing = members.find((m) => m.tool === 'chatgpt' && !m.sessionId);
+    if (existing) {
+      setMembers((prev) => prev.filter((m) => m.id !== existing.id));
+      return;
+    }
+    if (members.length >= 5) return;
+    const assignedRole = inferDefaultTacticalRole({
+      tool: 'chatgpt',
+      model: 'GPT-6.2',
+      preset: squadPreset,
+      existingRoles: members.map((m) => m.tacticalRole),
+    });
+    const roleMeta = getTacticalRoleMeta(assignedRole);
+    const label =
+      roleMeta && assignedRole !== 'general'
+        ? `ChatGPT · ${roleMeta.shortLabel}`
+        : 'ChatGPT (6.2 Extra High)';
+    setMembers((prev) => [
+      ...prev,
+      {
+        id: `chatgpt_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+        nodeId: defaultNode,
+        tool: 'chatgpt',
+        roleLabel: label,
+        tacticalRole: assignedRole,
+        model: 'GPT-6.2',
+        reasoningEffort: 'Extra High',
+      },
+    ]);
+  };
+
   const addNewRoleMember = () => {
     if (members.length >= 5) return;
-    const label = newRoleLabel.trim() || `${TOOL_DOT[newTool].short} 成员 ${members.length + 1}`;
+    const isChatGpt = newTool === 'chatgpt';
+    const assignedRole =
+      newTacticalRole === 'auto'
+        ? inferDefaultTacticalRole({
+            tool: newTool,
+            model: isChatGpt ? 'GPT-6.2' : undefined,
+            preset: squadPreset,
+            existingRoles: members.map((m) => m.tacticalRole),
+          })
+        : newTacticalRole;
+    const roleMeta = getTacticalRoleMeta(assignedRole);
+    const label =
+      newRoleLabel.trim() ||
+      (roleMeta && assignedRole !== 'general'
+        ? `${TOOL_DOT[newTool].short} · ${roleMeta.shortLabel}`
+        : isChatGpt
+          ? 'ChatGPT (6.2 Extra High)'
+          : `${TOOL_DOT[newTool].short} 成员 ${members.length + 1}`);
     setMembers((prev) => [
       ...prev,
       {
@@ -879,9 +989,12 @@ export function CreateGroupChatModal({
         nodeId: newNodeId,
         tool: newTool,
         roleLabel: label,
+        tacticalRole: assignedRole,
+        ...(isChatGpt ? { model: 'GPT-6.2', reasoningEffort: 'Extra High' } : {}),
       },
     ]);
     setNewRoleLabel('');
+    setNewTacticalRole('auto');
   };
 
   const submit = async () => {
@@ -890,6 +1003,7 @@ export function CreateGroupChatModal({
     try {
       await onCreate({
         topic: topic.trim(),
+        squadPreset,
         maxRounds,
         allowFallback,
         members: members.map((m) => ({
@@ -899,6 +1013,8 @@ export function CreateGroupChatModal({
           cwd: m.cwd,
           sessionTitle: m.sessionTitle,
           roleLabel: m.roleLabel,
+          tacticalRole: m.tacticalRole,
+          roleBrief: m.roleBrief,
           model: m.model,
           reasoningEffort: m.reasoningEffort,
         })),
@@ -940,79 +1056,235 @@ export function CreateGroupChatModal({
             />
           </label>
 
-          {initialDraft?.sourceRoomId ? <div className="rounded-xl border p-3 text-xs space-y-2" style={{ borderColor: 'var(--border)' }}><div>沿用本群成员</div><div className="flex gap-2 flex-wrap">{members.map((m) => <span key={m.id} className="px-2 py-1 rounded" style={{ background: 'var(--panel-2)' }}>{m.roleLabel}</span>)}</div></div> : <>
-          {/* 已选群成员（2~5 人） */}
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between">
-              <span style={{ color: 'var(--muted)' }}>
-                已拉进群的成员（{members.length}/5，至少选 2 位，按顺序轮流发言）
-              </span>
-              {members.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setMembers([])}
-                  className="text-[11px] hover:underline cursor-pointer"
-                  style={{ color: 'var(--muted)' }}
-                >
-                  清空重选
-                </button>
-              )}
-            </div>
-            {members.length === 0 ? (
-              <div
-                className="rounded-xl border border-dashed px-3 py-2.5 text-[11.5px]"
-                style={{ borderColor: 'var(--border)', color: 'var(--muted)' }}
-              >
-                请在下方勾选至少 2 个已有会话，或临时新拉 AI 成员（你也可以直接让置顶主脑帮你一键拉群）
+          {initialDraft?.sourceRoomId ? (
+            <div className="rounded-xl border p-3 text-xs space-y-2" style={{ borderColor: 'var(--border)' }}>
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium">沿用本群成员与战术角色</span>
+                {squadPreset !== 'free_chat' && (
+                  <span className="px-2 py-0.5 rounded-full text-[10.5px]" style={{ background: 'var(--panel-2)', color: 'var(--accent)' }}>
+                    {SQUAD_PRESETS[squadPreset].label}
+                  </span>
+                )}
               </div>
-            ) : (
-              <div className="flex items-center gap-1.5 flex-wrap">
-                {liveMembers.map((m, idx) => (
-                  <span
-                    key={m.id}
-                    className="inline-flex items-center gap-1.5 pl-2 pr-1.5 py-1 rounded-full border text-[11.5px]"
-                    style={{ background: 'var(--panel-2)', borderColor: 'var(--border)', color: 'var(--text)' }}
-                  >
-                    <span className="font-semibold text-[11px]">{idx + 1}.</span>
-                    <ToolBadge tool={m.tool} size="xs" />
-                    <span className="font-medium">{m.roleLabel}</span>
-                    {m.model && (
-                      <span className="text-[10px] px-1.5 py-0.2 rounded" style={{ background: 'var(--bg)', color: 'var(--muted)' }}>
-                        {m.model}
-                        {m.reasoningEffort ? ` · ${m.reasoningEffort}` : ''}
-                      </span>
-                    )}
-                    {m.writerLocked ? (
-                      <span
-                        className="text-[10px]"
-                        style={{ color: 'var(--appr)' }}
-                        title="该对话正在 Codex 桌面端打开占用；如要写回原对话，请先在 Codex 桌面端切到别的对话"
+              <div className="flex gap-2 flex-wrap">
+                {members.map((m, idx) => {
+                  const rm = getTacticalRoleMeta(m.tacticalRole);
+                  return (
+                    <span
+                      key={m.id}
+                      className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg border"
+                      style={{ background: 'var(--panel-2)', borderColor: 'var(--border)' }}
+                    >
+                      <span className="text-[10.5px] opacity-70">{idx + 1}.</span>
+                      <span>{m.roleLabel}</span>
+                      {rm && rm.id !== 'general' && (
+                        <span
+                          className="px-1.5 py-0.2 rounded text-[10px] font-medium"
+                          style={{ background: rm.bgColor, color: rm.color }}
+                        >
+                          {rm.emoji} {rm.shortLabel}
+                        </span>
+                      )}
+                    </span>
+                  );
+                })}
+              </div>
+            </div>
+          ) : (
+            <>
+              {/* 一键战术阵型模板（4 套预设，点击自动按顺位分配成员角色；DSH 主脑常驻场控不占 5 席） */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span style={{ color: 'var(--muted)' }}>
+                    一键阵型模板（自动分配战术角色与发言纪律 · DSH 主脑常驻场控不占席）
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-1.5" data-testid="squad-preset-grid">
+                  {SQUAD_PRESET_LIST.map((preset) => {
+                    const activePreset = squadPreset === preset.id;
+                    const previewSlots = preset.id === 'free_chat' ? [] : preset.slots.slice(0, preset.id === 'fast_review' ? 2 : 3);
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        data-testid={`squad-preset-${preset.id}`}
+                        onClick={() => applySquadPreset(preset.id)}
+                        className="text-left rounded-xl border px-2.5 py-2 transition cursor-pointer hover:opacity-95 space-y-1"
+                        style={{
+                          background: activePreset ? 'rgba(139,92,246,0.12)' : 'var(--bg)',
+                          borderColor: activePreset ? '#8b5cf6' : 'var(--border)',
+                          boxShadow: activePreset ? '0 0 0 1px rgba(139,92,246,0.35)' : undefined,
+                        }}
                       >
-                        桌面占用
-                      </span>
-                    ) : m.sessionId && (m.tool === 'codex' || m.tool === 'antigravity') ? (
-                      <span className="text-[10px]" style={{ color: 'var(--run)' }}>
-                        {m.tool === 'antigravity' && m.sourceStore === 'app' ? '桌面原对话直连' : '可直连原对话'}
-                      </span>
-                    ) : m.tool === 'workbuddy' ? (
-                      <span className="text-[10px]" style={{ color: 'var(--appr)' }}>
-                        待手动取件
-                      </span>
-                    ) : (
-                      <span className="text-[10px] opacity-65">{m.sessionId ? '原会话' : '新角色'}</span>
-                    )}
+                        <div className="flex items-center justify-between gap-1.5">
+                          <span className="font-semibold text-[12px]" style={{ color: 'var(--text)' }}>
+                            {preset.label}
+                          </span>
+                          <span
+                            className="text-[10px] px-1.5 py-0.2 rounded-full"
+                            style={{
+                              background: activePreset ? 'rgba(139,92,246,0.22)' : 'var(--panel-2)',
+                              color: activePreset ? '#a78bfa' : 'var(--muted)',
+                            }}
+                          >
+                            {preset.recommendedCount}
+                          </span>
+                        </div>
+                        <div className="text-[10.5px] leading-4" style={{ color: 'var(--muted)' }}>
+                          {preset.desc}
+                        </div>
+                        {previewSlots.length > 0 && (
+                          <div className="flex items-center gap-1 flex-wrap pt-0.5">
+                            {previewSlots.map((slotId, sIdx) => {
+                              const rm = TACTICAL_ROLES[slotId];
+                              return (
+                                <span
+                                  key={`${preset.id}-${slotId}`}
+                                  className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded text-[10px]"
+                                  style={{ background: rm.bgColor, color: rm.color }}
+                                >
+                                  {sIdx + 1}.{rm.emoji}
+                                  {rm.shortLabel}
+                                </span>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* 已选群成员（2~5 人，支持一键切角色与调整发言顺位） */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span style={{ color: 'var(--muted)' }}>
+                    已拉进群的成员（{members.length}/5，至少选 2 位，按顺位发言，可随时改角色或调序）
+                  </span>
+                  {members.length > 0 && (
                     <button
                       type="button"
-                      onClick={() => setMembers((prev) => prev.filter((x) => x.id !== m.id))}
-                      className="p-0.5 rounded-full hover:opacity-75 cursor-pointer"
+                      onClick={() => setMembers([])}
+                      className="text-[11px] hover:underline cursor-pointer"
                       style={{ color: 'var(--muted)' }}
                     >
-                      <X className="w-3 h-3" />
+                      清空重选
                     </button>
-                  </span>
-                ))}
-              </div>
-            )}
+                  )}
+                </div>
+                {members.length === 0 ? (
+                  <div
+                    className="rounded-xl border border-dashed px-3 py-2.5 text-[11.5px]"
+                    style={{ borderColor: 'var(--border)', color: 'var(--muted)' }}
+                  >
+                    请在下方勾选至少 2 个已有会话，或临时新拉 AI 成员（选入后将按上方阵型自动分配战术角色）
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    {liveMembers.map((m, idx) => {
+                      const roleMeta = getTacticalRoleMeta(m.tacticalRole ?? 'general') ?? TACTICAL_ROLES.general;
+                      return (
+                        <div
+                          key={m.id}
+                          data-testid={`group-member-row-${idx}`}
+                          className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl border text-[11.5px] flex-wrap"
+                          style={{ background: 'var(--panel-2)', borderColor: 'var(--border)', color: 'var(--text)' }}
+                        >
+                          <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                            <span className="font-semibold text-[11px] w-4 shrink-0 text-center" style={{ color: 'var(--muted)' }}>
+                              {idx + 1}.
+                            </span>
+                            <ToolBadge tool={m.tool} size="xs" />
+                            <span className="font-medium truncate max-w-[165px]" title={m.roleLabel}>
+                              {m.roleLabel}
+                            </span>
+                            {m.model && (
+                              <span
+                                className="text-[10px] px-1.5 py-0.2 rounded truncate max-w-[110px]"
+                                style={{ background: 'var(--bg)', color: 'var(--muted)' }}
+                              >
+                                {m.model}
+                              </span>
+                            )}
+                            {m.writerLocked ? (
+                              <span
+                                className="text-[10px] shrink-0"
+                                style={{ color: 'var(--appr)' }}
+                                title="该对话正在 Codex 桌面端打开占用；如要写回原对话，请先在 Codex 桌面端切到别的对话"
+                              >
+                                桌面占用
+                              </span>
+                            ) : m.sessionId && (m.tool === 'codex' || m.tool === 'antigravity') ? (
+                              <span className="text-[10px] shrink-0" style={{ color: 'var(--run)' }}>
+                                {m.tool === 'antigravity' && m.sourceStore === 'app' ? '桌面直连' : '可直连'}
+                              </span>
+                            ) : m.tool === 'workbuddy' ? (
+                              <span className="text-[10px] shrink-0" style={{ color: 'var(--appr)' }}>
+                                待手动取件
+                              </span>
+                            ) : null}
+                          </div>
+
+                          <div className="flex items-center gap-1 shrink-0">
+                            <select
+                              aria-label={`${m.roleLabel} 战术角色`}
+                              data-testid={`group-member-role-${idx}`}
+                              value={m.tacticalRole ?? 'general'}
+                              onChange={(e) => updateMemberRole(m.id, e.target.value as RoomTacticalRoleId)}
+                              title={roleMeta.summary}
+                              className="rounded-lg border px-2 py-0.5 text-[11px] font-medium outline-none cursor-pointer"
+                              style={{
+                                background: roleMeta.bgColor,
+                                borderColor: roleMeta.id === 'general' ? 'var(--border)' : roleMeta.color,
+                                color: roleMeta.id === 'general' ? 'var(--text)' : roleMeta.color,
+                              }}
+                            >
+                              {TACTICAL_ROLE_LIST.map((r) => (
+                                <option
+                                  key={r.id}
+                                  value={r.id}
+                                  style={{ background: 'var(--panel)', color: 'var(--text)' }}
+                                >
+                                  {r.emoji} {r.label}
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              disabled={idx === 0}
+                              onClick={() => moveMember(idx, -1)}
+                              className="p-1 rounded hover:opacity-80 disabled:opacity-25 cursor-pointer"
+                              style={{ color: 'var(--muted)' }}
+                              title="上移发言顺位"
+                            >
+                              <ArrowUp className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={idx === liveMembers.length - 1}
+                              onClick={() => moveMember(idx, 1)}
+                              className="p-1 rounded hover:opacity-80 disabled:opacity-25 cursor-pointer"
+                              style={{ color: 'var(--muted)' }}
+                              title="下移发言顺位"
+                            >
+                              <ArrowDown className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setMembers((prev) => prev.filter((x) => x.id !== m.id))}
+                              className="p-1 rounded hover:opacity-75 cursor-pointer"
+                              style={{ color: 'var(--muted)' }}
+                              title="移出群聊"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
 
             {/* Codex 桌面端占用实时预警 + 一键重检 */}
             {lockedCodexMembers.length > 0 && (
@@ -1079,6 +1351,25 @@ export function CreateGroupChatModal({
                 </span>
               </div>
             )}
+
+            {/* ChatGPT 聊天模式（GPT-6.2 · Extra High · 不扣 Codex 额度）说明 */}
+            {members.some((m) => m.tool === 'chatgpt') && (
+              <div
+                data-testid="create-room-chatgpt-notice"
+                className="rounded-xl border px-3 py-2 text-[11px] leading-4"
+                style={{ background: 'rgba(16,163,127,0.09)', borderColor: 'rgba(16,163,127,0.38)', color: '#10a37f' }}
+              >
+                <strong>
+                  {members[0]?.tool === 'chatgpt'
+                    ? 'ChatGPT 聊天（GPT-6.2 · Extra High · 零 Codex 额度）当前排在第 1 席：'
+                    : 'ChatGPT 聊天模式（GPT-6.2 · Extra High · 不计 Codex/Work 共享额度）：'}
+                </strong>
+                <span style={{ color: 'var(--text)' }}>
+                  轮到它时会在群内弹出「复制本轮提示词 / 回填回复并继续」操作栏；请确认 ChatGPT 聊天窗口选择{' '}
+                  <strong>GPT-6.2 · Extra High</strong>，回填回复后会自动唤醒下一位 AI 继续接力。
+                </span>
+              </div>
+            )}
           </div>
 
           {/* 双标签选人区 */}
@@ -1123,6 +1414,43 @@ export function CreateGroupChatModal({
                     style={{ color: 'var(--text)' }}
                   />
                 </div>
+                {(() => {
+                  const pickedChatGpt = members.some((m) => m.tool === 'chatgpt' && !m.sessionId);
+                  return (
+                    <button
+                      type="button"
+                      data-testid="quick-add-chatgpt-chat"
+                      onClick={toggleQuickChatGpt}
+                      disabled={!pickedChatGpt && members.length >= 5}
+                      className="w-full text-left px-2.5 py-2 rounded-lg border flex items-center justify-between gap-2 cursor-pointer transition disabled:opacity-45"
+                      style={{
+                        background: pickedChatGpt ? 'rgba(16,163,127,0.14)' : 'rgba(16,163,127,0.06)',
+                        borderColor: pickedChatGpt ? 'rgba(16,163,127,0.6)' : 'rgba(16,163,127,0.28)',
+                        color: 'var(--text)',
+                      }}
+                    >
+                      <div className="flex items-center gap-2 min-w-0 flex-1">
+                        <ToolBadge tool="chatgpt" size="xs" />
+                        <span className="font-medium truncate">ChatGPT 聊天模式（不计 Codex 额度）</span>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <span
+                          className="text-[10px] px-1.5 py-0.5 rounded font-medium"
+                          style={{ background: 'rgba(16,163,127,0.16)', color: '#10a37f' }}
+                        >
+                          GPT-6.2 · Extra High
+                        </span>
+                        {pickedChatGpt ? (
+                          <Check className="w-3.5 h-3.5" style={{ color: '#10a37f' }} />
+                        ) : (
+                          <span className="text-[10.5px] font-medium" style={{ color: '#10a37f' }}>
+                            + 拉入
+                          </span>
+                        )}
+                      </div>
+                    </button>
+                  );
+                })()}
                 <div className="max-h-48 overflow-y-auto space-y-1">
                   {selectableSessions.length === 0 ? (
                     <div className="py-4 text-center text-[11.5px]" style={{ color: 'var(--muted)' }}>
@@ -1233,20 +1561,36 @@ export function CreateGroupChatModal({
                       style={{ background: 'var(--panel)', borderColor: 'var(--border)', color: 'var(--text)' }}
                     >
                       <option value="codex">Codex</option>
+                      <option value="chatgpt">ChatGPT 聊天 (GPT-6.2 · Extra High · 零额度)</option>
                       <option value="antigravity">Antigravity (Anti)</option>
                       <option value="workbuddy">WorkBuddy (WB)</option>
+                      <option value="grok">Grok Build (ACP · 推荐破局红队)</option>
                       <option value="dsh">DeepSeek Harness (DeepSeek Flash)</option>
                       <option value="claude">Claude Code</option>
                       <option value="opencode">OpenCode</option>
                     </select>
                   </label>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <select
+                    value={newTacticalRole}
+                    onChange={(e) => setNewTacticalRole(e.target.value as RoomTacticalRoleId | 'auto')}
+                    className="rounded-lg border px-2 py-1.5 text-xs"
+                    style={{ background: 'var(--panel)', borderColor: 'var(--border)', color: 'var(--text)' }}
+                    title="为新成员指定战术角色"
+                  >
+                    <option value="auto">自动按阵型分配角色</option>
+                    {TACTICAL_ROLE_LIST.map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {r.emoji} {r.label}
+                      </option>
+                    ))}
+                  </select>
                   <input
                     value={newRoleLabel}
                     onChange={(e) => setNewRoleLabel(e.target.value)}
-                    placeholder="给它起个群内角色名，例如：架构审查员 / 挑刺专家"
-                    className="flex-1 rounded-lg border px-2.5 py-1.5 outline-none"
+                    placeholder="可选：自定义昵称（不填则自动用工具+角色名）"
+                    className="flex-1 min-w-[160px] rounded-lg border px-2.5 py-1.5 outline-none"
                     style={{ background: 'var(--panel)', borderColor: 'var(--border)', color: 'var(--text)' }}
                   />
                   <button
@@ -1263,7 +1607,7 @@ export function CreateGroupChatModal({
             )}
           </div>
 
-          </>}
+          </>)}
           <details className="space-y-2"><summary className="cursor-pointer" style={{ color: 'var(--muted)' }}>高级连接与讨论设置</summary>
           {/* 原对话直连策略与诚实说明 */}
           <div
@@ -1296,11 +1640,11 @@ export function CreateGroupChatModal({
               style={{ background: 'var(--bg)', borderColor: 'var(--border)', color: 'var(--text)' }}
             >
               <option value={2}>2 轮（最省）</option>
-              <option value={3}>3 轮（推荐）</option>
+              <option value={3}>3 轮</option>
               <option value={4}>4 轮</option>
               <option value={6}>6 轮</option>
               <option value={8}>8 轮</option>
-              <option value={10}>10 轮</option>
+              <option value={10}>10 轮（推荐）</option>
               <option value={12}>12 轮</option>
               <option value={16}>16 轮</option>
               <option value={20}>20 轮（长讨论）</option>

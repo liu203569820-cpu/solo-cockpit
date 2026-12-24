@@ -78,7 +78,9 @@ export class AgentRoomStore {
   private inferToolKind(agentName: string, explicit?: string): ExternalToolKind | undefined {
     const s = `${explicit ?? ''} ${agentName}`.toLowerCase();
     if (s.includes('workbuddy') || s.includes('workwuddy') || s.includes('codebuddy') || /\bwb\b/.test(s)) return 'workbuddy';
-    if (s.includes('codex') || s.includes('chatgpt') || s.includes('gpt')) return 'codex';
+    if (s.includes('grok') || s.includes('cursor-agent') || /\bcursor\b/.test(s)) return 'grok';
+    if (s.includes('chatgpt')) return 'chatgpt';
+    if (s.includes('codex') || s.includes('gpt')) return 'codex';
     if (s.includes('anti') || s.includes('agy') || s.includes('gemini')) return 'antigravity';
     if (s.includes('claude')) return 'claude';
     if (s.includes('opencode')) return 'opencode';
@@ -182,6 +184,10 @@ export class AgentRoomStore {
       if (name === 'workbuddy' || name === 'wb') {
         const wbSeats = participants.filter((p) => p.tool === 'workbuddy');
         if (wbSeats.length === 1) return wbSeats[0];
+      }
+      if (name === 'chatgpt' || name === 'chatgpt-chat' || name === 'gpt-6.2') {
+        const cgSeats = participants.filter((p) => p.tool === 'chatgpt');
+        if (cgSeats.length === 1) return cgSeats[0];
       }
     }
     return undefined;
@@ -1025,6 +1031,7 @@ export async function callStudioReviewTool(
     actorRunId?: string;
     taskId: string;
     handoffRev: number;
+    expectedTaskRevision?: number;
     verdict: 'approved' | 'rejected';
     reproSteps?: string;
     comment?: string;
@@ -1046,6 +1053,7 @@ export async function callStudioReviewTool(
     `/api/rooms/${encodeURIComponent(roomView.roomId)}/studio/tasks/${encodeURIComponent(args.taskId)}/review`,
     {
       handoffRev: args.handoffRev,
+      expectedTaskRevision: args.expectedTaskRevision,
       reviewerRunId: seat.runId,
       reviewerLabel: seat.name,
       verdict: args.verdict,
@@ -1337,6 +1345,7 @@ const TOOLS = [
         actorRunId: { type: 'string', description: '可选：显式评审人 runId' },
         taskId: { type: 'string', description: '目标任务卡 ID' },
         handoffRev: { type: 'number', description: '被评审的当前最新交付版本号（须与 task.handoffRev 一致）' },
+        expectedTaskRevision: { type: 'integer', description: '已核对的最新 task.revision。同版复核必须明确提交此值' },
         verdict: { type: 'string', enum: ['approved', 'rejected'], description: 'approved=验收通过 / rejected=退回修正（必附 reproSteps）' },
         reproSteps: { type: 'string', description: '退回修正时必填的可复现步骤' },
         comment: { type: 'string', description: '可选：评审说明与核验依据' },
@@ -1504,13 +1513,19 @@ function startStdioServer(): void {
               submitForReview: args.submitForReview === undefined ? true : Boolean(args.submitForReview),
             });
           } else if (toolName === 'studio_review_task') {
+            if (!Number.isSafeInteger(args.handoffRev) || Number(args.handoffRev) < 1 ||
+                (args.verdict !== 'approved' && args.verdict !== 'rejected') ||
+                (args.expectedTaskRevision !== undefined && !Number.isSafeInteger(args.expectedTaskRevision))) {
+              throw new Error('验收必须明确提交交付版本和通过或退回的结论，复核时须带任务版本');
+            }
             result = await callStudioReviewTool(store, {
               roomRef: String(args.roomName ?? args.roomId ?? ''),
               agentName: String(args.agentName ?? ''),
               actorRunId: args.actorRunId ? String(args.actorRunId) : undefined,
               taskId: String(args.taskId ?? ''),
-              handoffRev: Number(args.handoffRev ?? 1),
-              verdict: args.verdict === 'rejected' ? 'rejected' : 'approved',
+              handoffRev: Number(args.handoffRev),
+              expectedTaskRevision: args.expectedTaskRevision as number | undefined,
+              verdict: args.verdict,
               reproSteps: args.reproSteps ? String(args.reproSteps) : undefined,
               comment: args.comment ? String(args.comment) : undefined,
             });

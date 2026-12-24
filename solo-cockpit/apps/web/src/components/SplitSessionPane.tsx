@@ -7,8 +7,10 @@ import { ToolBadge } from './ToolBadge.js';
 
 const SPLIT_TOOL_SHORT: Record<ExternalToolKind, string> = {
   codex: 'Codex',
+  chatgpt: 'ChatGPT',
   antigravity: 'Anti',
   workbuddy: 'WB',
+  grok: 'Grok',
   dsh: 'DSH',
   claude: 'Claude',
   opencode: 'OpenCode',
@@ -236,6 +238,7 @@ export function SplitSessionPane({
 
       <ChatView
         messages={detail?.messages ?? []}
+        mediaContext={{ nodeId: target.nodeId, cwd: detail?.session.cwd }}
         plan={detail?.plan}
         loading={loading}
         sending={sending}

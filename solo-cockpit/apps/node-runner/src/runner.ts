@@ -37,7 +37,7 @@ import { AcpHarnessAdapter } from './adapters/acp-adapter.js';
 import { CodexAppServerAdapter } from './adapters/codex-adapter.js';
 import { HeadlessStreamAdapter } from './adapters/headless-adapter.js';
 import { ModelApiAdapter } from './adapters/model-api-adapter.js';
-import { inspectLocalArtifact, listAllLocalSessions, readLocalSessionDetail } from './session-scanner.js';
+import { inspectLocalArtifact, listAllLocalSessions, readLocalImageBinary, readLocalSessionDetail } from './session-scanner.js';
 import { reconcileLocalSessionTurn } from './session-reconcile.js';
 import { sendMessageToLocalToolSession } from './session-sender.js';
 import { restartCodexDesktopToReleaseLocks } from './codex-lock-release.js';
@@ -231,6 +231,17 @@ export class NodeRunner {
         isolation: 'L0_GIT_WARN',
         quotaGroup: 'workbuddy-tencent',
         roles: ['brain', 'coder', 'reviewer'],
+      },
+      {
+        cmd: 'cursor-agent',
+        profileId: 'grok-build-acp',
+        label: 'Grok Build (Cursor ACP)',
+        architecture: 'acp',
+        steer: 'interrupt-resend',
+        approvals: 'server-request',
+        isolation: 'L0_GIT_WARN',
+        quotaGroup: 'xai-cursor',
+        roles: ['reviewer', 'coder', 'brain'],
       },
     ];
 
@@ -443,6 +454,14 @@ export class NodeRunner {
         this.send({ type: 'node.rpc.res', reqId: req.reqId, ok: true, data: preview });
         return;
       }
+      if (req.method === 'sessions.image') {
+        const img = readLocalImageBinary({
+          filePath: String(p.filePath ?? ''),
+          cwd: p.cwd ? String(p.cwd) : undefined,
+        });
+        this.send({ type: 'node.rpc.res', reqId: req.reqId, ok: true, data: img });
+        return;
+      }
       if (req.method === 'sessions.reconcile') {
         const probe = reconcileLocalSessionTurn({
           relayId: String(p.relayId ?? ''),
@@ -474,6 +493,7 @@ export class NodeRunner {
           workBuddyFullCli: p.workBuddyFullCli === true,
           preferredModel: p.preferredModel ? String(p.preferredModel) : undefined,
           preferredEffort: p.preferredEffort ? String(p.preferredEffort) : undefined,
+          readOnlyMode: p.readOnlyMode === true,
           onProgress: (phase, detail, meta) => {
             const now = Date.now();
             const key = `${phase}:${meta?.nativeRequestId ?? ''}:${detail ?? ''}`;

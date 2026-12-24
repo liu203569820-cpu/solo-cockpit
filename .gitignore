@@ -17,6 +17,7 @@ dist/
 *.p12
 *.pfx
 local-credentials.json
+chatgpt-mcp-secret.json
 credentials.json
 cockpit-root.json
 coverage/

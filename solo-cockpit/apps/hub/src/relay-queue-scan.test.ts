@@ -34,9 +34,11 @@ function fixture(dependentHead = false) {
   const tasks = Object.fromEntries(group.tasks.map(task => [task.title, task])) as Record<'A' | 'B' | 'C', StudioTaskRecord>;
 
   function review(title: 'A' | 'B' | 'C', verdict: 'approved' | 'rejected') {
+    if (verdict === 'rejected') studio.updateDispatchTaskDefinition({ roomId: room.roomId,
+      taskId: tasks[title].taskId, actorId: 'human', acceptanceCriteria: 'verify the updated requirements' });
     const task = studio.getTask(tasks[title].taskId)!;
     studio.reviewTask({
-      roomId: room.roomId, taskId: task.taskId, handoffRev: task.handoffRev,
+      roomId: room.roomId, taskId: task.taskId, handoffRev: task.handoffRev, expectedTaskRevision: task.revision,
       reviewerRunId: 'review', reviewerLabel: 'Review', verdict,
       reproSteps: verdict === 'rejected' ? 'upstream evidence is no longer accepted' : undefined,
     });

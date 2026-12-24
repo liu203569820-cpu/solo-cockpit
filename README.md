@@ -4,6 +4,16 @@
 
 Codex 已经跟你改了半天代码，Antigravity 也在另一个窗口里看过设计。现在想让它们互相评审，通常得重新解释背景、复制回答，再自己判断双方说的是不是同一版。Solo Cockpit 把这两段已有会话接进一个 Windows 本地工作台。你可以在群里问一个问题，让一个成员实现、另一个成员验收，沿着同一条讨论记录回看依据。
 
+## 两个 AI 意见不一，怎么拍板？
+
+做一个订单导出功能，开发建议空结果时只给提示，运营却需要带表头的空文件交接。新版**决策卡**把两种方案、支持者、代价和回滚办法放在一起。你可以先补充要求，让双方继续讨论，也可以选定方案并单独确认执行。确认后还要回看执行回执和验收结果。
+
+![空表导出决策卡比较两个选项，已选中保留表头并填入验收意见](docs/decision-review.png)
+
+*新版决策组件在 Edge 中的演示。示例停在填意见这一步，没有派发任务。*
+
+组队时可以指定谁负责实现、谁提出反例、谁独立验收。想先试一轮，选「极速互审」或「研发铁三角」即可查看角色分配。角色说明用于协作分工，文件访问边界仍需在执行端配置。
+
 ## 从桌面原会话到独立验收
 
 **选已有会话入群。** 在「拉群」窗口勾选已了解实现细节的 Codex 会话，再加上负责验收的 Antigravity 会话。两位成员和本轮目标可以在发起讨论前一起核对。
@@ -18,7 +28,7 @@ Codex 已经跟你改了半天代码，Antigravity 也在另一个窗口里看�
 
 ![分工与执行泳道中三项任务处于不同阶段，展开的任务显示交件版本和独立验收人](docs/workflow-lanes.png)
 
-*以上为实际工作台的浏览器截图。会话、发言、交付和验收状态均为演示数据。*
+*以上三图保留自早期版本的工作台演示。会话、发言、交付和验收状态均为演示数据。*
 
 ## 什么情况下值得用
 
@@ -41,7 +51,7 @@ Codex 原会话被写锁占用时，默认由操作者决定是否重启桌面�
 
 ## Windows 快速开始
 
-准备 Node.js 24、pnpm 和 Git for Windows，并确认它们在 PowerShell 的 PATH 中。本候选版在 Node.js 24.22.3、pnpm 12.23.0 上完成构建验证。从包含本 README 的仓库根目录执行：
+准备 Node.js 24、pnpm 和 Git for Windows，并确认它们在 PowerShell 的 PATH 中。本版在 Node.js 24.22.3、pnpm 12.23.0 上完成构建验证。从包含本 README 的仓库根目录执行：
 
 ```powershell
 .\setup\deploy.ps1 -ValidateOnly
@@ -53,6 +63,8 @@ node .\setup\start-core.mjs
 
 新装后会话列表可能为空。先按接入指南连接你使用的客户端，再点击「拉群」，选一个已有会话作为成员，从一个只读评审问题开始。核心启动器只绑定本机回环，WorkBuddy 自动派发默认关闭。真实模型使用各客户端自己的登录、权限及额度。[Windows 桌面接入指南](docs/WINDOWS.md)
 
+**已有安装升级。** 先备份本机数据并核对在途任务。在独立目录检出新版做校验和构建，保留原有凭据及启动配置。在用的工作台可能监测构建变更并重启，请勿在运行目录直接覆盖构建。单节点维护可参考[决策卡切换与回退](solo-cockpit/scripts/decision-v2-release.md)。
+
 ## 可接入哪些客户端
 
 | 客户端 | 接入方式 | 使用边界 |
@@ -60,10 +72,16 @@ node .\setup\start-core.mjs
 | Codex Desktop | 通过 `codex app-server` 定位或续用指定 thread；可在原聊天挂载 `agent-room` MCP | 原会话占用、登录和本机版本会影响可用操作。 |
 | Antigravity Desktop | Sidecar 把请求投递到指定 conversation，Stop Hook 将该轮回复送回；可挂载同房 MCP | 需要兼容的桌面版、已启用的 Sidecar 和可用的回执通道。 |
 | WorkBuddy | 支持原会话手动取件、回帖与核对；另有 CLI 接力适配 | 手动收发有历史实机记录。自动唤醒、续聊和写入能力需要在目标电脑分别验收。 |
-| DeepSeek Harness Desktop | 可在桌面侧栏嵌入同一套工作台 | 属于可选宿主集成，需要另装工作台插件并核对宿主版本。 |
+| DeepSeek Harness Desktop | 从桌面侧栏打开工作台 | 可选插件，兼容范围见[宿主清单](solo-cockpit/packages/dsh-workbench/package.json)。 |
+| ChatGPT | 通过 MCP 读讨论、回帖，或由操作者手动回填 | 用于讨论和评审，不能接收本地代码执行派单。 |
+| Grok Build | 通过 ACP 尝试接续会话 | 依赖本机客户端和权限模式。原会话不可用时，留意是否另建了交接会话。 |
+
+**请保护 ChatGPT MCP 连接地址。** 完整地址含访问密钥，持有者可能读取多个房间并回帖。不要把完整地址放进截图、日志、聊天记录或仓库。暴露后应立即停用相关入口并更换密钥。默认本机启动不提供外部客户端可达的公网地址。
 
 ## 代码与许可
 
 `solo-cockpit/` 是 pnpm 工作区，含 Hub、Node Runner、Web 前端和 DSH 插件。`setup/` 提供 Windows 校验、部署和启动入口。`agent-room-pack/` 与 `antigravity-bridge/` 提供客户端配置模板和桥接源码。
 
-Solo Cockpit 的原创代码与随附原创文档采用 Apache License 2.0。第三方组件和材料沿用各自的条款。[项目许可证](LICENSE) · [两处设计参考的来源核查](docs/PROVENANCE.md) · [依赖与第三方声明](docs/THIRD-PARTY.md) · [本次验证、隐私和许可审阅](docs/RELEASE-REVIEW.md)
+Solo Cockpit 的原创代码与随附原创文档采用 Apache License 2.0。第三方组件和材料沿用各自的条款。[项目许可证](LICENSE) · [设计参考与来源核查](docs/PROVENANCE.md) · [依赖与第三方声明](docs/THIRD-PARTY.md) · [验证记录与首次公开审阅](docs/RELEASE-REVIEW.md)
+
+维护代码或更换截图后，请在提交前[同步更新部署清单](docs/RELEASE-REVIEW.md#维护发布清单)。否则新安装会在源码完整性校验阶段停止。

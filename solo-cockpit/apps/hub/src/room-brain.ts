@@ -2,12 +2,15 @@ import {
   type RoomBrainActionReceipt,
   type RoomBrainRequestRecord,
   type RoomBrainTriggerKind,
+  type RoomDecisionDoorType,
   type RoomRecord,
   type RoomRelayRecord,
   type RoomTurnRecord,
   type StudioGroupRecord,
   type StudioTaskRecord,
   type WorkflowEscalationCategory,
+  SQUAD_PRESETS,
+  getTacticalRoleMeta,
   redactText,
 } from '@cockpit/contracts';
 
@@ -86,8 +89,29 @@ export type RoomBrainAction =
     }
   | {
       type: 'escalate_human';
+      title?: string;
+      doorType?: RoomDecisionDoorType;
+      irreversibleNote?: string;
       reason: string;
-      options?: string[];
+      taskId?: string;
+      options?: Array<
+        | string
+        | {
+            id?: string;
+            label: string;
+            summary?: string;
+            pros?: string;
+            cons?: string;
+            effort?: string;
+            reversibility?: string;
+            completeness?: string;
+            supporters?: string;
+            recommended?: boolean;
+          }
+      >;
+      recommendedOptionId?: string;
+      recommendationReason?: string;
+      netOutcome?: string;
     };
 
 export const DEFAULT_WATCHDOG_STALL_MS = 90_000;
@@ -203,7 +227,10 @@ export function buildRoomBrainPrompt(opts: {
     const isHost = room.hostRunId === p.runId ? '｜主持' : '';
     const onlineText = p.online === false ? `离线(${p.offlineLabel || p.offlineReason || '暂态离线'})` : '在线';
     const sid = p.sourceSessionId || p.actualSessionId || p.sessionId || '无';
-    return `- [${seat}] runId=${p.runId} | 名称=${shortSnippet(p.roleLabel)}${isHost} | nodeId=${p.nodeId} | 工具=${p.tool || 'unknown'} | sessionId=${sid} | cwd=${shortSnippet(p.cwd || '未知', 300)} | 模型=${p.model || '默认'} | 状态=${onlineText}`;
+    const roleMeta = getTacticalRoleMeta(p.tacticalRole);
+    const roleText = roleMeta && roleMeta.id !== 'general' ? `${roleMeta.emoji}${roleMeta.label}` : '自由讨论';
+    const briefText = p.roleBrief?.trim() ? `(${shortSnippet(p.roleBrief.trim(), 60)})` : '';
+    return `- [${seat}] runId=${p.runId} | 名称=${shortSnippet(p.roleLabel)}${isHost} | 战术角色=${roleText}${briefText} | nodeId=${p.nodeId} | 工具=${p.tool || 'unknown'} | sessionId=${sid} | cwd=${shortSnippet(p.cwd || '未知', 300)} | 模型=${p.model || '默认'} | 状态=${onlineText}`;
   });
 
   const sessionTailLines: string[] = [];
@@ -247,7 +274,11 @@ export function buildRoomBrainPrompt(opts: {
 
   const focusTask = opts.focusTaskId ? tasks.find((t) => t.taskId === opts.focusTaskId) : undefined;
   const triggerHeader =
-    triggerKind === 'human_chat'
+    triggerKind === 'decision_summary'
+      ? '【只提炼决策卡】只能提交 escalate_human，禁止执行、派单或改权。' + redactText(opts.userMessage || '')
+      : triggerKind === 'decision_execute'
+      ? '【执行当前已选方案】仅在原任务授权内推进，无法执行时回报原因。' + redactText(opts.userMessage || '')
+      : triggerKind === 'human_chat'
       ? `【触发来源：操作者（用户）直接向你发话（未 @工兵，全阶段默认由你这位全能 DSH 管家接管）】\n操作者原话：${redactText(opts.userMessage || '')}`
       : triggerKind === 'stop_loss_mediate'
         ? `【触发来源：2 次退回内部止损自动调解（第 1 次自动调解机会；若第 3 次仍退回将转人类拍板）】\n聚焦任务卡：${focusTask ? `${focusTask.taskId}「${focusTask.title}」(负责人=${focusTask.ownerLabel}/${focusTask.ownerRunId}, 验收人=${focusTask.reviewerLabel}/${focusTask.reviewerRunId}, 退回=${focusTask.rejectCount}次)` : opts.focusTaskId || '未知'}`
@@ -262,7 +293,7 @@ export function buildRoomBrainPrompt(opts: {
     '- {"type":"resolve_stop_loss","taskId":"<taskId>","action":"internal_resume","resolutionNote":"具体归因与可执行折中方案","notifyOwner":true,"ownerInstruction":"明确告诉负责人按此方案修正并调用 studio_deliver_task"}',
     '- {"type":"set_member_online","runId":"<离线成员runId>","online":true}  （将暂态离线/限流恢复的成员重新标为在线）',
     '- {"type":"resume_discussion","addRounds":2,"steerText":"推进讨论指引"}',
-    '- {"type":"escalate_human","reason":"仅当确需人类拍板（改目标/预算/权限/验收标准，或原会话持续人工占用）时使用","options":["选项1","选项2"]}',
+    '- {"type":"escalate_human","doorType":"one_way|two_way","irreversibleNote":"单向门时必填：一句话说清什么不可逆或最坏后果","title":"一句话点明要取舍的核心问题","reason":"大白话(ELI10)：1~2句说清正在纠结什么、不选会卡住什么（禁堆技术黑话）","taskId":"<可选关联taskId>","options":[{"id":"A","label":"方案A短标题","summary":"具体做什么","pros":"核心收益","cons":"代价与风险","effort":"低/中/高代价","reversibility":"是否可回滚和恢复成本","completeness":"如9/10或最小试点","supporters":"如🔥破局红队","recommended":true},{"id":"B","label":"方案B短标题","summary":"具体做什么","pros":"核心收益","cons":"代价与风险","effort":"低/中/高代价","completeness":"如8/10","supporters":"如⚙️硬核主程"}],"recommendationReason":"一句话说清为什么推荐该项","netOutcome":"按推荐项执行后的「一句话净结果（Net）」"}  （系统会自动把该卡片渲染到群内独立的「待你取舍 / 拍板」板块供操作者 5 秒点选！）',
   ];
 
   const humanOnlyActions = [
@@ -274,6 +305,9 @@ export function buildRoomBrainPrompt(opts: {
   ];
 
   const allowedActionsSpec =
+    triggerKind === 'decision_summary' ? commonRepairActions.filter(s => s.includes('"type":"escalate_human"')) :
+    triggerKind === 'decision_execute' ? commonRepairActions.filter(s =>
+      /"type":"(escalate_human|resolve_stop_loss|relay_member|resume_discussion)"/.test(s)) :
     triggerKind === 'human_chat' ? [...commonRepairActions, ...humanOnlyActions] : commonRepairActions;
 
   return [
@@ -303,10 +337,15 @@ export function buildRoomBrainPrompt(opts: {
     '5. 看到 `internal_paused`（2 次退回止损）：结合最近评审 `reproSteps` 与原对话最新进展，能在原验收口径内收敛就直接 `resolve_stop_loss(internal_resume, notifyOwner=true)` 给清晰可执行修法；确涉改目标/预算/权限/验收标准才 `escalate_human`。',
     '6. 证据铁律：绝不编造文件、哈希或测试结果；区分“原对话已查实”与“待核实”。如果用户只是闲聊、咨询或问进度且现场无卡点，直接清晰回答，不要乱派动作打扰工兵。',
     '7. Codex 静态缓存锁（SESSION_LOCKED 且原对话实际 idle）：Codex 桌面端会把点开过的对话缓存在内存持续占锁。巡检时绝不私自重启桌面端，只需提示操作者点击「重启 Codex 释放锁」按钮，或直接回复「重启 Codex 释放锁」由你安全执行重启并重试。',
+    '8. 独立「待你取舍 / 拍板」板块与单/双向门铁律（借鉴贝索斯单/双向门 + gstack ELI10 决策简报）：每当出现路线分歧、目标/范围/验收取舍、成员离线换人或不可逆高风险决策时，绝不只写在普通聊天段落里让用户自己翻，必须同步输出结构化 `escalate_human` 动作：',
+    '   - 先按贝索斯门型分级：`one_way`（🔴 单向门·不可逆高后果：方向大改、永久删除/迁移、付费、公开外部操作，必须写明 `irreversibleNote` 不可逆代价并强制交人类拍板）；`two_way`（🟢 双向门·可回滚低代价：局部方案选择、低成本试点，标清推荐项让操作者 3 秒快选）；',
+    '   - `reason` 必须用大白话（ELI10）说清「在纠结什么 + 不选会卡住什么」，附带 `recommendationReason` 与 `netOutcome`（一句话净结果）；每个选项写明 `pros`/`cons`/`effort`/`completeness`/`supporters`（支持该派的群角色）。',
+    '9. 尊重群内 5 角色战术分工：🔥破局红队专职第一性原理剥本质、逆向拆台与产出更好想法（除非操作者明确要求，不要把重型写代码任务硬派给红队）；⚙️硬核主程与🎨体验与视觉主担复用落地与反 AI 味体验打磨；🛡️铁面验收官优先配为独立验收人（禁自审、无新鲜实测不放行）；🧭全局整合手负责二阶后果推演、全局契约与试点/演进收口（禁和稀泥）。若红队与主程路线针锋相对，主动把激进破局版 vs 稳健工程版整理成 `escalate_human` 对比卡交操作者拍板！',
     '',
     '【当前房间实时状态（Hub 从 SQLite 实时拉取，100% 权威）】',
     `- roomId: ${room.roomId}`,
     `- 议题: ${room.topic}`,
+    `- 阵型: ${room.squadPreset ? `${SQUAD_PRESETS[room.squadPreset].label}（${SQUAD_PRESETS[room.squadPreset].desc}）` : '自由混编'}`,
     `- 状态: status=${room.status} | topicStage=${room.topicStage || 'discussing'} | 轮次=${room.currentRound}/${room.maxRounds} | activeSpeaker=${room.activeSpeakerRunId || '无'} | paused=${Boolean(room.topicPaused)} | hasPendingDraft=${opts.hasPendingDraft}`,
     activeGroup
       ? `- 活跃工作室组: ${activeGroup.groupId}「${activeGroup.title}」 status=${activeGroup.status} | 整合人=${activeGroup.integratorLabel}(${activeGroup.integratorRunId})`
@@ -321,17 +360,30 @@ export function buildRoomBrainPrompt(opts: {
     '【任务卡列表】',
     ...(taskLines.length > 0 ? taskLines : ['- 暂无任务卡']),
     '',
+    '【当前待操作者取舍/拍板卡片（open 状态）】',
+    ...((room.decisions ?? []).filter((d) => d.status === 'open').length > 0
+      ? (room.decisions ?? [])
+          .filter((d) => d.status === 'open')
+          .map(
+            (d) =>
+              `- ${d.decisionId}「${d.title}」(${d.doorType === 'one_way' ? '单向门·不可逆' : d.doorType === 'two_way' ? '双向门·可回滚' : d.source}${d.taskId ? `, task=${d.taskId}` : ''})：${d.summary} | 选项：${d.options.map((o) => `${o.id}.${o.label}${o.recommended ? '(推荐)' : ''}`).join(' / ')}`
+          )
+      : ['- 暂无待拍板卡片']),
+    '',
     '【最近接力队列（含阻塞关系与报错原文）】',
     ...(recentRelays.length > 0 ? recentRelays : ['- 暂无接力记录']),
     '',
     '【最近 10 条群消息】',
     ...(recentTurns.length > 0 ? recentTurns : ['- 暂无历史消息']),
     '',
-    '【回复与动作执行规范】',
-    '1. 先用简洁直白的简体中文回应（说清你从房间/原对话查到的事实、根因与你马上要做的修复/下一步）。',
-    '2. 只要发现可修复卡点（如 `timeout_needs_review` 堵死席位、`internal_paused` 待调解、漏交件、需催办）或用户下了明确指令，就在回复最末尾附加一个 ```cockpit-actions 代码块（严格 JSON 数组），Hub 会立刻自动执行并把回执贴出来：',
+    '【高管汇报与动作执行规范（金字塔 BLUF 原则，15 秒看完）】',
+    '1. 面向操作者的回复固定采用「BLUF 结论先行」三段式，说人话、严禁拿原始 relayId / runId / 表字段刷屏：',
+    '   - ①【一句话现状】：直接给结论——当前进度在哪、卡没卡、**需不需要操作者现在动手**（不需要时第一句就写明「你现在什么都不用做，我继续盯」）；',
+    '   - ②【已查实进展 vs 阻塞/未验证边界】：严格分开写已实测落地的事实与当前风险/未核查项，绝不混为一谈；',
+    '   - ③【下一步 / 需你拍板】：说明你马上自动推什么；如需人类拍板，点明单向门/双向门及核心取舍并同步上墙到「待你取舍」板块。',
+    '2. 只要发现可修复卡点（如 `timeout_needs_review` 堵死席位、`internal_paused` 待调解、漏交件、需催办）或需要上墙取舍卡/执行用户指令，就在回复最末尾附加一个 ```cockpit-actions 代码块（严格 JSON 数组），Hub 会立刻自动执行并把回执贴出来：',
     ...allowedActionsSpec,
-    '3. 绝不编造不存在的 taskId / runId / relayId；无需动作时只输出自然语言回复，不附代码块。',
+    '3. 绝不编造不存在的 taskId / runId / relayId；无需动作时只输出自然语言简报，不附代码块。',
   ].join('\n');
 }
 
@@ -399,8 +451,13 @@ export function evaluateRoomStallWatchdog(opts: {
     hasUnfinishedWork = openTasks.length > 0 || opts.closureReady;
   } else if (room.status === 'active') {
     const activeSpeaker = room.participants.find((p) => p.runId === room.activeSpeakerRunId);
-    // DSH/WB 席位另有专属桥接，仅在非等待人工取件且完全静默超阈值时报警
-    hasUnfinishedWork = Boolean(activeSpeaker && activeSpeaker.online !== false && activeSpeaker.tool !== 'workbuddy');
+    // DSH/WB/ChatGPT 席位另有专属桥接或人工触发，仅在非等待人工取件且完全静默超阈值时报警
+    hasUnfinishedWork = Boolean(
+      activeSpeaker &&
+        activeSpeaker.online !== false &&
+        activeSpeaker.tool !== 'workbuddy' &&
+        activeSpeaker.tool !== 'chatgpt'
+    );
   } else {
     return { shouldTrigger: false, reason: `房间状态 ${room.status} 无需自动巡检` };
   }

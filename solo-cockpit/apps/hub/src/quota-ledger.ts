@@ -21,10 +21,12 @@ export function resolveQuotaPoolKey(
   });
   const hint = `${p.model ?? ''} ${p.roleLabel ?? ''}`.toLowerCase();
   let modelFamily = 'default';
-  if (/claude|sonnet|opus|haiku/.test(hint)) modelFamily = 'claude';
+  if (p.tool === 'chatgpt') modelFamily = 'chatgpt-chat';
+  else if (/claude|sonnet|opus|haiku/.test(hint)) modelFamily = 'claude';
   else if (/gemini/.test(hint)) modelFamily = 'gemini';
   else if (/gpt|codex|o1|o3|o4/.test(hint) || p.tool === 'codex') modelFamily = 'codex';
   else if (/kimi|glm|minimax|hunyuan|hy4/.test(hint) || p.tool === 'workbuddy') modelFamily = 'workbuddy';
+  else if (/grok/.test(hint) || p.tool === 'grok') modelFamily = 'grok';
   else if (/deepseek|flash/.test(hint) || p.tool === 'dsh') modelFamily = 'deepseek';
   else if (p.tool === 'opencode') modelFamily = 'opencode';
 

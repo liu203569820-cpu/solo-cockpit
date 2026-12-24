@@ -25,6 +25,7 @@ import {
   Play,
   RefreshCw,
   RotateCcw,
+  Scale,
   Search,
   Settings,
   ShieldAlert,
@@ -47,9 +48,11 @@ import type {
   RoomParticipant,
   RoomRequestUsageItem,
   RoomSandboxRestoreStatus,
+  RoomSquadPresetId,
   RoomTurnRequestRecord,
   SessionArtifactItem,
 } from '@cockpit/contracts';
+import { SQUAD_PRESETS, getTacticalRoleMeta } from '@cockpit/contracts/room-roles';
 import {
   IS_DSH_EMBEDDED,
   approveStudioTaskCommands,
@@ -122,6 +125,7 @@ import { StudioBoard, describeTaskPlanDispatch } from './components/StudioBoard.
 import { ToolBadge, TOOL_BADGE_META } from './components/ToolBadge.js';
 import { TopicWorkflowBar } from './components/TopicWorkflowBar.js';
 import { WorkflowSwimlanes } from './components/WorkflowSwimlanes.js';
+import { DecisionPanel } from './components/DecisionPanel.js';
 import { buildWorkflowLanes } from './core/workflow-lanes.js';
 import { describeTopicWorkflow, groupTopicRooms, isTopicSyncEvent, type TopicRoomExtras } from './core/topic-workflow.js';
 import {
@@ -396,8 +400,10 @@ function seatCircle(seatNumber: number): string {
 
 function formatAppShort(tool?: ExternalToolKind, fallbackLabel?: string): string {
   if (tool === 'codex') return 'Codex';
+  if (tool === 'chatgpt') return 'ChatGPT';
   if (tool === 'antigravity') return 'Anti';
   if (tool === 'workbuddy') return 'WB';
+  if (tool === 'grok') return 'Grok';
   if (tool === 'dsh') return 'DSH';
   if (tool === 'claude') return 'Claude';
   if (tool === 'opencode') return 'OpenCode';
@@ -438,8 +444,10 @@ type FilterTab = 'all' | ExternalToolKind | 'room';
 const TOOL_META: Record<ExternalToolKind, { label: string; short: string; color: string; bg: string }> = {
   dsh: { label: 'DeepSeek Harness', short: 'DSH', color: '#a371f7', bg: 'rgba(163,113,247,0.16)' },
   codex: { label: 'Codex', short: 'Codex', color: '#3fb950', bg: 'rgba(63,185,80,0.16)' },
+  chatgpt: { label: 'ChatGPT 聊天', short: 'ChatGPT', color: '#10a37f', bg: 'rgba(16,163,127,0.16)' },
   antigravity: { label: 'Antigravity', short: 'Anti', color: '#06b6d4', bg: 'rgba(6,182,212,0.16)' },
   workbuddy: { label: 'WorkBuddy', short: 'WB', color: '#ec4899', bg: 'rgba(236,72,153,0.16)' },
+  grok: { label: 'Grok Build', short: 'Grok', color: '#f97316', bg: 'rgba(249,115,22,0.16)' },
   claude: { label: 'Claude Code', short: 'Claude', color: '#f0a020', bg: 'rgba(240,160,32,0.16)' },
   opencode: { label: 'OpenCode', short: 'OpenCode', color: '#58a6ff', bg: 'rgba(88,166,255,0.16)' },
 };
@@ -589,6 +597,7 @@ export function App() {
   const [groupDraft, setGroupDraft] = useState<{
     topic?: string;
     sourceRoomId?: string;
+    squadPreset?: RoomSquadPresetId;
     maxRounds?: number;
     members?: GroupMemberDraft[];
   } | null>(null);
@@ -693,6 +702,11 @@ export function App() {
     };
   } | null>(null);
   const [wbBusyAction, setWbBusyAction] = useState<string | null>(null);
+  // ChatGPT 聊天模式（GPT-6.2 · Extra High）零额度手动/远程 MCP 讨论回填状态
+  const [chatGptPasteOpenRoomId, setChatGptPasteOpenRoomId] = useState<string | null>(null);
+  const [chatGptPasteText, setChatGptPasteText] = useState('');
+  const [chatGptPasteSignal, setChatGptPasteSignal] = useState<'auto' | 'ASK_PEER' | 'AGREE' | 'ESCALATE'>('auto');
+  const [chatGptBusy, setChatGptBusy] = useState(false);
 
   // 房间草稿与待回复引用按 roomId 独立隔离持久化 + 窄屏抽屉响应 + 跳回高亮
   const [roomDrafts, setRoomDrafts] = useState<Record<string, RoomDraftEntry>>(() => loadRoomDrafts());
@@ -701,6 +715,7 @@ export function App() {
   const [highlightedTurnId, setHighlightedTurnId] = useState<string | null>(null);
   const [expandedOlderRooms, setExpandedOlderRooms] = useState<Set<string>>(new Set());
   const [expandedSummaryRooms, setExpandedSummaryRooms] = useState<Set<string>>(new Set());
+  const [decisionPanelOpenRooms, setDecisionPanelOpenRooms] = useState<Set<string>>(new Set());
   const [expandedStaleSummaryIds, setExpandedStaleSummaryIds] = useState<Set<string>>(new Set());
   const [openMemberCardKey, setOpenMemberCardKey] = useState<string | null>(null);
   const [titleEditDraft, setTitleEditDraft] = useState<{ roomId: string; value: string } | null>(null);
@@ -773,6 +788,12 @@ export function App() {
   const activeRoomStudioVersionForScroll = roomStudio
     ? `${roomStudio.groups.length}:${roomStudio.tasks.length}:${roomStudio.drafts?.length ?? 0}:${roomStudio.tasks.map((t) => t.revision).join(',')}`
     : '';
+  const activeRoomDecisionSigForScroll = activeRoomKeyForReset
+    ? (() => {
+        const ds = rooms.find((r) => r.roomId === activeRoomKeyForReset)?.decisions ?? [];
+        return `${ds.length}:${ds.filter((d) => d.status === 'open').length}:${ds.map((d) => `${d.decisionId}:${d.status}`).join(',')}`;
+      })()
+    : '';
 
   // 打开群聊默认定位在最底部；用户停留在底部附近时跟随新消息与底部泳道加载，主动上翻历史时绝不抢滚动条
   useEffect(() => {
@@ -802,6 +823,7 @@ export function App() {
     activeRoomLastTurnIdForScroll,
     activeRoomSummarySeqForScroll,
     activeRoomStudioVersionForScroll,
+    activeRoomDecisionSigForScroll,
     highlightedTurnId,
   ]);
 
@@ -987,6 +1009,12 @@ export function App() {
           );
           if (hasStudioUpdate && activeStudioRoomRef.current) {
             void loadRoomStudio(activeStudioRoomRef.current, true);
+          }
+          const hasDecisionUpdate = batch.events.some(
+            (e) => e.kind === 'system.notice' && Boolean(e.body?.roomDecisionUpdated)
+          );
+          if (hasDecisionUpdate) {
+            void refreshSnapshot();
           }
           const needsRefresh = batch.events.some(isTopicSyncEvent);
           if (needsRefresh) {
@@ -1999,6 +2027,7 @@ export function App() {
                 ['codex', 'Codex'],
                 ['antigravity', 'Anti'],
                 ['workbuddy', 'WB'],
+                ['grok', 'Grok'],
                 ['dsh', 'DSH'],
                 ['claude', 'Claude'],
                 ['opencode', 'OpenCode'],
@@ -2049,6 +2078,20 @@ export function App() {
                       <span className={`text-[13px] truncate ${isSelected ? 'font-medium' : ''}`}>{r.topic}</span>
                     </div>
                     <div className="flex items-center gap-1 shrink-0">
+                      {(() => {
+                        const openCnt = (r.decisions ?? []).filter((d) => d.status === 'open').length;
+                        if (openCnt <= 0) return null;
+                        return (
+                          <span
+                            data-testid={`room-sidebar-decisions-${r.roomId}`}
+                            className="text-[10px] px-1.5 py-0.5 rounded-full font-semibold group-hover:hidden"
+                            style={{ background: 'rgba(240,160,32,0.2)', color: 'var(--appr)' }}
+                            title={`有 ${openCnt} 项待你取舍 / 拍板`}
+                          >
+                            取舍 {openCnt}
+                          </span>
+                        );
+                      })()}
                       {r.status === 'active' ? (() => {
                         const sp = r.participants.find((p) => p.runId === r.activeSpeakerRunId);
                         if (sp?.tool === 'workbuddy') {
@@ -2078,6 +2121,18 @@ export function App() {
                               title={ui?.bannerDesc ?? '轮到 WorkBuddy 桌面原会话手动取件（不会自动唤醒）'}
                             >
                               {label}
+                            </span>
+                          );
+                        }
+                        if (sp?.tool === 'chatgpt') {
+                          return (
+                            <span
+                              data-testid={`room-sidebar-chatgpt-wait-${r.roomId}`}
+                              className="text-[10px] px-1.5 py-0.5 rounded-full font-medium group-hover:hidden"
+                              style={{ background: 'rgba(16,163,127,0.16)', color: '#10a37f' }}
+                              title="轮到 ChatGPT 聊天模式（GPT-6.2 · Extra High）通过远程 MCP 或手动回填发言"
+                            >
+                              待ChatGPT
                             </span>
                           );
                         }
@@ -2237,7 +2292,7 @@ export function App() {
             </>
           ) : (
             <div className="flex items-center gap-1.5 flex-wrap">
-              {(['codex', 'antigravity', 'workbuddy', 'dsh', 'claude', 'opencode'] as ExternalToolKind[]).map((tk) => (
+              {(['codex', 'chatgpt', 'antigravity', 'workbuddy', 'grok', 'dsh', 'claude', 'opencode'] as ExternalToolKind[]).map((tk) => (
                 <ToolBadge key={tk} tool={tk} size="xs" />
               ))}
             </div>
@@ -2622,6 +2677,7 @@ export function App() {
               return (
             <ChatView
               messages={displayMessages}
+              mediaContext={{ nodeId: active.nodeId, cwd: detail?.session.cwd ?? activeSum?.cwd }}
               plan={detail?.plan}
               loading={loadingDetail}
               sending={Boolean(activePending)}
@@ -2919,6 +2975,8 @@ export function App() {
                 cwd: p.cwd ?? matched?.cwd,
                 sessionTitle: p.sessionTitle ?? matched?.title,
                 roleLabel: p.roleLabel,
+                tacticalRole: p.tacticalRole,
+                roleBrief: p.roleBrief,
                 model: p.model ?? matched?.model,
                 reasoningEffort: p.reasoningEffort ?? matched?.reasoningEffort,
                 writerLocked: matched?.writerLocked,
@@ -2929,7 +2987,8 @@ export function App() {
             setGroupDraft({
               topic: '',
               sourceRoomId: activeRoom.roomId,
-              maxRounds: Math.max(4, Math.min(20, activeRoom.maxRounds)),
+              squadPreset: activeRoom.squadPreset,
+              maxRounds: Math.max(10, Math.min(20, activeRoom.maxRounds)),
               members: reusedMembers,
             });
             setDualChatOpen(true);
@@ -2997,6 +3056,7 @@ export function App() {
             (roomStudio?.changeCards ?? []).filter((x) => x.status === 'pending_human_approval').length +
             (roomStudio?.drafts ?? []).filter((x) => x.status === 'pending_review').length;
           const unresolvedRoomCount = (activeRoom?.pendingQuestions ?? []).filter((q) => !q.resolved).length;
+          const openDecisionCount = (activeRoom?.decisions ?? []).filter((d) => d.status === 'open').length;
           const roomSummaryFallback = activeRoom?.pinnedSummary?.status === 'host_timeout_fallback';
           return (
           <>
@@ -3005,8 +3065,54 @@ export function App() {
                 <div className="flex items-center gap-2 min-w-0 flex-1">
                   <Users className="w-4 h-4 shrink-0" style={{ color: 'var(--accent)' }} />
                   <h1 className="font-semibold text-sm truncate" title={activeRoom.topic}>{activeRoom.topic}</h1>
+                  {activeRoom.squadPreset && activeRoom.squadPreset !== 'free_chat' && (
+                    <span
+                      data-testid="room-squad-preset-badge"
+                      className="px-2 py-0.5 rounded-full text-[10.5px] font-medium shrink-0"
+                      style={{ background: 'rgba(139,92,246,0.14)', color: '#a78bfa' }}
+                      title={SQUAD_PRESETS[activeRoom.squadPreset]?.desc}
+                    >
+                      {SQUAD_PRESETS[activeRoom.squadPreset]?.shortLabel}
+                    </span>
+                  )}
                 </div>
                 <div className="flex items-center gap-2 text-xs flex-wrap">
+                  <button
+                    type="button"
+                    data-testid="topic-decision-panel-btn"
+                    onClick={() => {
+                      const rid = activeRoom.roomId;
+                      setDecisionPanelOpenRooms((prev) => {
+                        const next = new Set(prev);
+                        next.add(rid);
+                        return next;
+                      });
+                      requestAnimationFrame(() => {
+                        document
+                          .getElementById(`room-decision-panel-${rid}`)
+                          ?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                      });
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border cursor-pointer hover:opacity-90"
+                    style={
+                      openDecisionCount > 0
+                        ? {
+                            background: 'rgba(240,160,32,0.14)',
+                            borderColor: 'var(--appr)',
+                            color: 'var(--appr)',
+                            fontWeight: 600,
+                          }
+                        : { borderColor: 'var(--border)', color: 'var(--text)' }
+                    }
+                    title={
+                      openDecisionCount > 0
+                        ? `有 ${openDecisionCount} 项待你取舍/拍板，点击直达取舍板块`
+                        : '打开「待你取舍 / 拍板」专属板块，可一键请 DSH 总结取舍项'
+                    }
+                  >
+                    <Scale className="w-3.5 h-3.5" />
+                    {openDecisionCount > 0 ? `待取舍 ${openDecisionCount}` : '取舍板块'}
+                  </button>
                   {pendingRoomApprovalCount > 0 && <button type="button" data-testid="topic-pending-approval" onClick={() => { setStudioOpen(true); void loadRoomStudio(activeRoom.roomId, true); }} className="px-2.5 py-1 rounded-lg border cursor-pointer" style={{ borderColor: 'var(--appr)', color: 'var(--appr)' }}>待你确认 {pendingRoomApprovalCount}</button>}
                   {!topicWorkflow?.delivered && !topicExtras?.topicWithdrawn && (activeRoom.status === 'executing' || (roomStudio?.groups.length ?? 0) > 0) && (
                     <button
@@ -4291,7 +4397,13 @@ export function App() {
                                   className="rounded-xl px-3 py-2 text-[12.5px] leading-6 break-words"
                                   style={{ background: 'var(--panel-2)', color: 'var(--text)' }}
                                 >
-                                  <MarkdownBody text={r.resultSummary} />
+                                  <MarkdownBody
+                                    text={r.resultSummary}
+                                    mediaContext={{
+                                      nodeId: r.targetNodeId ?? 'local-win11',
+                                      cwd: activeRoom?.participants.find((p) => p.runId === r.targetRunId)?.cwd,
+                                    }}
+                                  />
                                 </div>
                               )}
                               {r.status === 'queued' && r.relayId && activeRoom && (
@@ -4701,6 +4813,8 @@ export function App() {
                         if (t.meta?.cardType === 'brain_reply' && t.meta.brainMeta) {
                           const bm = t.meta.brainMeta;
                           const triggerLabel =
+                            bm.triggerKind === 'decision_execute' ? '执行已选方案' :
+                            bm.triggerKind === 'decision_summary' ? '提炼取舍' :
                             bm.triggerKind === 'human_chat'
                               ? '回复你'
                               : bm.triggerKind === 'stop_loss_mediate'
@@ -4771,7 +4885,13 @@ export function App() {
                                 </span>
                               </div>
                               <div className="leading-6">
-                                <MarkdownBody text={t.content} />
+                                <MarkdownBody
+                                  text={t.content}
+                                  mediaContext={{
+                                    nodeId: activeRoom?.participants.find((p) => Boolean(p.cwd))?.nodeId ?? 'local-win11',
+                                    cwd: activeRoom?.participants.find((p) => Boolean(p.cwd))?.cwd,
+                                  }}
+                                />
                               </div>
                               {Array.isArray(bm.actions) && bm.actions.length > 0 && (
                                 <div className="pt-1.5 border-t flex flex-wrap gap-1.5" style={{ borderColor: 'var(--border)' }}>
@@ -5351,6 +5471,19 @@ export function App() {
                               <span className="font-semibold" style={{ color: memberColor }}>
                                 {displaySpeaker}
                               </span>
+                              {(() => {
+                                const rm = getTacticalRoleMeta(participant?.tacticalRole);
+                                if (!rm || rm.id === 'general') return null;
+                                return (
+                                  <span
+                                    className="px-1.5 py-0.2 rounded-full text-[10.5px] font-medium"
+                                    style={{ background: rm.bgColor, color: rm.color }}
+                                    title={rm.summary}
+                                  >
+                                    {rm.emoji} {rm.shortLabel}
+                                  </span>
+                                );
+                              })()}
                               {turnMeta?.staleVote && (
                                 <span
                                   className="px-1.5 py-0.5 rounded-full text-[10.5px]"
@@ -5597,7 +5730,17 @@ export function App() {
                       )}
 
                       <div className="pl-4 text-[14px] leading-[1.75] break-words" style={{ color: 'var(--text)' }}>
-                        <MarkdownBody text={t.content} />
+                        <MarkdownBody
+                          text={t.content}
+                          mediaContext={{
+                            nodeId:
+                              activeRoom?.participants.find((p) => p.runId === t.speakerRunId)?.nodeId ??
+                              (t.nodeId && t.nodeId !== 'hub' && t.nodeId !== 'system' ? t.nodeId : 'local-win11'),
+                            cwd:
+                              activeRoom?.participants.find((p) => p.runId === t.speakerRunId)?.cwd ??
+                              activeRoom?.participants.find((p) => Boolean(p.cwd))?.cwd,
+                          }}
+                        />
                       </div>
                     </div>
                   );
@@ -5671,6 +5814,142 @@ export function App() {
                           >
                             复制手动唤醒词
                           </button>
+                        )}
+                      </div>
+                    );
+                  }
+                  if (activeSpeaker.tool === 'chatgpt') {
+                    const targetModel = activeSpeaker.model || 'GPT-6.2';
+                    const targetEffort = activeSpeaker.reasoningEffort || 'Extra High';
+                    const pasteOpen = chatGptPasteOpenRoomId === activeRoom.roomId;
+                    const handleCopyPrompt = async () => {
+                      setChatGptBusy(true);
+                      try {
+                        const rawPrompt = await fetchRoomDialoguePrompt(
+                          activeRoom.roomId,
+                          activeRoom.revision,
+                          activeSpeaker.runId
+                        );
+                        const fullPrompt = `【请在 ChatGPT 聊天模式确认选用 ${targetModel} · ${targetEffort}（不计 Codex 额度）】\n\n${rawPrompt}`;
+                        await navigator.clipboard?.writeText(fullPrompt);
+                        pushToast('ok', `已复制本轮完整提示词（目标档位：${targetModel} · ${targetEffort}）`);
+                      } catch (err) {
+                        pushToast('err', err instanceof Error ? err.message : '拉取本轮讨论提示词失败');
+                      } finally {
+                        setChatGptBusy(false);
+                      }
+                    };
+                    const handleSubmitChatGptReply = async () => {
+                      const raw = chatGptPasteText.trim();
+                      if (!raw) return;
+                      setChatGptBusy(true);
+                      try {
+                        const parsed = parseStrictTrailingSignal(raw);
+                        const finalSignal = chatGptPasteSignal === 'auto' ? parsed.signal : chatGptPasteSignal;
+                        await postRoomTurn(activeRoom.roomId, {
+                          speakerRunId: activeSpeaker.runId,
+                          speakerLabel: activeSpeaker.roleLabel,
+                          nodeId: activeSpeaker.nodeId || 'hub',
+                          artifactRevision: activeRoom.artifactRevision,
+                          proposalVersion: activeRoom.proposalVersion,
+                          content: parsed.cleanText || raw,
+                          signal: finalSignal,
+                          meta: {
+                            tool: 'chatgpt',
+                            selectedModel: targetModel,
+                            selectedReasoningEffort: targetEffort,
+                            model: targetModel,
+                            modelSource: 'unknown',
+                          },
+                        });
+                        setChatGptPasteText('');
+                        setChatGptPasteSignal('auto');
+                        setChatGptPasteOpenRoomId(null);
+                        await refreshSnapshot();
+                        pushToast('ok', `已回填 ${activeSpeaker.roleLabel}（${targetModel} · ${targetEffort}）发言并自动唤醒下一位`);
+                      } catch (err) {
+                        pushToast('err', err instanceof Error ? err.message : '提交 ChatGPT 回复失败');
+                      } finally {
+                        setChatGptBusy(false);
+                      }
+                    };
+                    return (
+                      <div
+                        data-testid="room-chatgpt-waiting-banner"
+                        className="rounded-xl border px-3 py-2.5 space-y-2 text-[12px]"
+                        style={{
+                          background: 'rgba(16,163,127,0.08)',
+                          borderColor: 'rgba(16,163,127,0.45)',
+                          color: 'var(--text)',
+                        }}
+                      >
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <div className="flex items-center gap-2 min-w-0 flex-1 flex-wrap">
+                            <ToolBadge tool="chatgpt" size="xs" />
+                            <span className="font-medium">{activeSpeaker.roleLabel}</span>
+                            <span
+                              className="px-1.5 py-0.5 rounded-full text-[10.5px] font-semibold shrink-0"
+                              style={{ background: 'rgba(16,163,127,0.16)', color: '#10a37f' }}
+                            >
+                              {targetModel} · {targetEffort} · 待发言
+                            </span>
+                            <span className="text-[11.5px]" style={{ color: 'var(--muted)' }}>
+                              复制提示词贴给 ChatGPT 聊天模式（确认选用 {targetModel} · {targetEffort}，不计 Codex 额度），拿到回复后点击右侧回填续跑。
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+                            <button
+                              type="button"
+                              disabled={chatGptBusy}
+                              onClick={() => void handleCopyPrompt()}
+                              className="px-2.5 py-1 rounded-lg border text-[11px] font-medium cursor-pointer hover:opacity-85 disabled:opacity-50"
+                              style={{ background: 'var(--panel)', borderColor: 'var(--border)', color: '#10a37f' }}
+                            >
+                              复制本轮提示词
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setChatGptPasteOpenRoomId(pasteOpen ? null : activeRoom.roomId)}
+                              className="px-2.5 py-1 rounded-lg text-[11px] font-medium cursor-pointer hover:opacity-90"
+                              style={{ background: '#10a37f', color: '#fff' }}
+                            >
+                              {pasteOpen ? '收起回填' : '回填回复并继续'}
+                            </button>
+                          </div>
+                        </div>
+                        {pasteOpen && (
+                          <div className="pt-1 space-y-2 border-t" style={{ borderColor: 'rgba(16,163,127,0.25)' }}>
+                            <textarea
+                              rows={4}
+                              value={chatGptPasteText}
+                              onChange={(e) => setChatGptPasteText(e.target.value)}
+                              placeholder={`粘贴 ChatGPT（${targetModel} · ${targetEffort}）的本轮回复正文；末尾若带 [SIGNAL: AGREE / ASK_PEER / ESCALATE] 会自动识别…`}
+                              className="w-full rounded-lg border px-2.5 py-2 text-xs outline-none resize-y leading-5"
+                              style={{ background: 'var(--bg)', borderColor: 'var(--border)', color: 'var(--text)' }}
+                            />
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                              <select
+                                value={chatGptPasteSignal}
+                                onChange={(e) => setChatGptPasteSignal(e.target.value as 'auto' | 'ASK_PEER' | 'AGREE' | 'ESCALATE')}
+                                className="rounded-lg border px-2 py-1 text-[11px]"
+                                style={{ background: 'var(--panel)', borderColor: 'var(--border)', color: 'var(--text)' }}
+                              >
+                                <option value="auto">信号：自动识别正文末尾（默认继续讨论）</option>
+                                <option value="ASK_PEER">ASK_PEER（继续由下一位讨论）</option>
+                                <option value="AGREE">AGREE（同意当前方案）</option>
+                                <option value="ESCALATE">ESCALATE（重大分歧请操作者拍板）</option>
+                              </select>
+                              <button
+                                type="button"
+                                disabled={chatGptBusy || !chatGptPasteText.trim()}
+                                onClick={() => void handleSubmitChatGptReply()}
+                                className="px-3 py-1 rounded-lg text-[11.5px] font-medium cursor-pointer disabled:opacity-40"
+                                style={{ background: '#10a37f', color: '#fff' }}
+                              >
+                                {chatGptBusy ? '提交中…' : '提交并唤醒下一位'}
+                              </button>
+                            </div>
+                          </div>
                         )}
                       </div>
                     );
@@ -5850,6 +6129,18 @@ export function App() {
                   </div>
                   );
                 })()}
+
+                {/* 独立「待你取舍 / 拍板」专属板块：DSH 主脑总结分歧选项，人类一点即拍板并回流主脑执行 */}
+                {activeRoom && (
+                  <DecisionPanel
+                    room={activeRoom}
+                    forceShowEmpty={decisionPanelOpenRooms.has(activeRoom.roomId)}
+                    onRefresh={async () => {
+                      await Promise.all([refreshSnapshot(), loadRoomStudio(activeRoom.roomId, true)]);
+                    }}
+                    onToast={pushToast}
+                  />
+                )}
 
                 {/* 共识自动展开分工草案与单点一键下发卡（讨论达成共识后自动浮现于底部，点一次即同事务批准+切执行态+入队） */}
                 {activeRoom && roomStudio && roomStudio.groups.length === 0 && (() => {
@@ -6873,6 +7164,7 @@ export function App() {
               const res = await createGroupChat({
                 topic: opts.topic,
                 sourceRoomId: groupDraft?.sourceRoomId,
+                squadPreset: opts.squadPreset,
                 maxRounds: opts.maxRounds,
                 allowFallback: opts.allowFallback,
                 members: opts.members,

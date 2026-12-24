@@ -1,4 +1,39 @@
-# 文件顾问锁与外部 CLI 调用的来源核查
+# 设计参考与来源核查
+
+## 决策卡 V2
+
+[讨论提示与输出格式](../solo-cockpit/apps/hub/src/room-brain.ts)明确写明参考了单向门与双向门的决策分类，以及 [gstack](https://github.com/garrytan/gstack) 的 ELI10 简报方式。前者用来提示决定是否容易撤回，后者要求用易懂的话讲清取舍。本项目把这些要求写入房间讨论提示，并由 Hub、共享契约和 Web 组件处理选项、版本与人工确认。锁文件未增加 gstack 依赖。未获得全部起草记录，不能据此断言所有提示词均独立起草。上游的 [MIT 许可与署名](https://github.com/garrytan/gstack/blob/main/LICENSE) 见下方。
+
+<details>
+<summary>gstack · MIT License</summary>
+
+```text
+MIT License
+
+Copyright (c) 2026 Garry Tan
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+</details>
+
+## 文件顾问锁与外部 CLI 调用的来源核查
 
 核查日期为 2026-12-05。核查对象是候选版的两个 MCP 工具、相关调用链及三份桌面协作技能。结论针对可复核的版本和记录。
 

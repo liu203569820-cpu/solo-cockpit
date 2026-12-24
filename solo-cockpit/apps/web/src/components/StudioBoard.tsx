@@ -1569,6 +1569,7 @@ export function StudioBoard({
                         onClick={() =>
                           void runAction(`revok:${t.taskId}`, async () => {
                             await reviewStudioTask(roomId, t.taskId, {
+                              expectedTaskRevision: t.revision,
                               handoffRev: t.handoffRev,
                               verdict: 'approved',
                             });
@@ -1613,6 +1614,7 @@ export function StudioBoard({
                     onClick={() =>
                       void runAction(`revrej:${t.taskId}`, async () => {
                         await reviewStudioTask(roomId, t.taskId, {
+                          expectedTaskRevision: t.revision,
                           handoffRev: t.handoffRev,
                           verdict: 'rejected',
                           reproSteps: rejectRepro.trim(),

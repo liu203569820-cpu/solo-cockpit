@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Code2, FileCode, FileImage, FileJson, FileText, FolderOpen, GitCompare, X } from 'lucide-react';
 import type { SessionArtifactItem, SessionArtifactPreview } from '@cockpit/contracts';
-import { fetchArtifactPreview } from '../core/api.js';
+import { buildLocalImageUrl, fetchArtifactPreview } from '../core/api.js';
 import { MarkdownBody } from './MarkdownBody.js';
 
 interface ArtifactDrawerProps {
@@ -228,14 +228,40 @@ export function ArtifactDrawer({ nodeId, cwd, artifacts, drawerMode = false, onC
                 <div className="rounded-lg border p-3" style={{ borderColor: 'var(--border)', color: 'var(--appr)' }}>
                   {preview.error}
                 </div>
-              ) : preview?.dataUrl ? (
+              ) : preview?.kind === 'image' ? (
                 <div className="space-y-2">
-                  <img
-                    src={preview.dataUrl}
-                    alt={preview.name}
-                    className="max-w-full rounded-lg border"
-                    style={{ borderColor: 'var(--border)' }}
-                  />
+                  <div
+                    className="rounded-lg border p-2 flex items-center justify-center"
+                    style={{
+                      borderColor: 'var(--border)',
+                      backgroundImage:
+                        'linear-gradient(45deg, rgba(128,128,128,0.14) 25%, transparent 25%), ' +
+                        'linear-gradient(-45deg, rgba(128,128,128,0.14) 25%, transparent 25%), ' +
+                        'linear-gradient(45deg, transparent 75%, rgba(128,128,128,0.14) 75%), ' +
+                        'linear-gradient(-45deg, transparent 75%, rgba(128,128,128,0.14) 75%)',
+                      backgroundSize: '16px 16px',
+                      backgroundPosition: '0 0, 0 8px, 8px -8px, -8px 0px',
+                      backgroundColor: 'var(--bg)',
+                    }}
+                  >
+                    <img
+                      src={preview.dataUrl || buildLocalImageUrl({ filePath: selectedPath, nodeId, cwd })}
+                      alt={preview.name}
+                      className="max-w-full max-h-[60vh] object-contain rounded"
+                    />
+                  </div>
+                  <div className="flex items-center justify-between gap-2 text-[11px]" style={{ color: 'var(--muted)' }}>
+                    <span className="truncate font-mono-cn" title={preview.path}>{preview.path}</span>
+                    <a
+                      href={buildLocalImageUrl({ filePath: selectedPath, nodeId, cwd })}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="shrink-0 underline"
+                      style={{ color: 'var(--accent)' }}
+                    >
+                      新窗口查看原图
+                    </a>
+                  </div>
                 </div>
               ) : viewMode === 'diff' && preview?.diff ? (
                 <pre className="font-mono-cn text-[11px] leading-5 whitespace-pre-wrap break-all">
@@ -261,7 +287,7 @@ export function ArtifactDrawer({ nodeId, cwd, artifacts, drawerMode = false, onC
                 </pre>
               ) : viewMode === 'rendered' && preview?.content ? (
                 <div className="text-[12.5px] leading-6">
-                  <MarkdownBody text={preview.content} />
+                  <MarkdownBody text={preview.content} mediaContext={{ nodeId, cwd }} />
                 </div>
               ) : (
                 <div className="space-y-2">

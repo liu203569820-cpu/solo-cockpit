@@ -19,7 +19,7 @@ export function AutoDialogueModal({
   const [nodeB, setNodeB] = useState(onlineNode?.nodeId ?? 'local-win11');
   const [profileB, setProfileB] = useState('');
   const [labelB, setLabelB] = useState('反方/挑刺审阅');
-  const [maxRounds, setMaxRounds] = useState('3');
+  const [maxRounds, setMaxRounds] = useState('10');
   const [busy, setBusy] = useState(false);
 
   if (!autoDialogueOpen) return null;
@@ -42,7 +42,7 @@ export function AutoDialogueModal({
         payload: {
           topic: topic.trim(),
           question: topic.trim(),
-          maxRounds: Number(maxRounds) || 3,
+          maxRounds: Number(maxRounds) || 10,
           playbook: 'api_contract',
           agentA: { nodeId: nA?.nodeId ?? nodeA, profileId: effA, roleLabel: labelA.trim() || effA },
           agentB: { nodeId: nB?.nodeId ?? nodeB, profileId: effB, roleLabel: labelB.trim() || effB },
@@ -178,9 +178,11 @@ export function AutoDialogueModal({
               style={{ background: 'var(--bg)', borderColor: 'var(--border)' }}
             >
               <option value="2">2 轮（最省）</option>
-              <option value="3">3 轮（推荐）</option>
+              <option value="3">3 轮</option>
               <option value="4">4 轮</option>
-              <option value="6">6 轮（上限）</option>
+              <option value="6">6 轮</option>
+              <option value="10">10 轮（推荐）</option>
+              <option value="20">20 轮（上限）</option>
             </select>
           </label>
           <button

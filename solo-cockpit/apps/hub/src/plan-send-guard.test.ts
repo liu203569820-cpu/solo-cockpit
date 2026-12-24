@@ -41,7 +41,11 @@ function fixture() {
   studio.deliverTask({ roomId: room.roomId, taskId: a.taskId, actorLabel: 'Owner',
     cwd: dir, relPath: 'a.txt', submitForReview: true });
   function review(verdict: 'approved' | 'rejected') {
+    // A prior approval is final for its definition. Invalidate it via an explicit requirements change.
+    if (verdict === 'rejected') studio.updateDispatchTaskDefinition({ roomId: room.roomId, taskId: a.taskId,
+      actorId: 'human', acceptanceCriteria: 'verify the updated requirements' });
     studio.reviewTask({ roomId: room.roomId, taskId: a.taskId, handoffRev: 1,
+      expectedTaskRevision: studio.getTask(a.taskId)!.revision,
       reviewerRunId: 'review', reviewerLabel: 'Review', verdict,
       reproSteps: verdict === 'rejected' ? 'corrected review rejects the prior result' : undefined });
   }

@@ -10,6 +10,10 @@
       "types": "./dist/codex-task-policy.d.ts",
       "import": "./dist/codex-task-policy.js"
     },
+    "./room-roles": {
+      "types": "./dist/room-roles.d.ts",
+      "import": "./dist/room-roles.js"
+    },
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"

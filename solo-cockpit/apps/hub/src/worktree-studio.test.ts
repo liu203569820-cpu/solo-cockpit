@@ -6,6 +6,8 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { HubServer } from './server.js';
 import { buildRoomBrainPrompt, evaluateRoomStallWatchdog } from './room-brain.js';
+import { buildAutoDialoguePrompt, classifyChannelFailure, resolveProviderGroup } from './rooms.js';
+import { resolveQuotaPoolKey } from './quota-ledger.js';
 
 interface NodeRunnerInstance {
   start(): void;
@@ -953,6 +955,459 @@ test('E2E-6: 任务改派全联动——改派负责人自动避让自审切验�
       assert.equal(update.task.authScope.allowWriteDefault, dirs.length > 0);
     }
 
+  } finally {
+    await runner.stop();
+    await hub.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('E2E-7: 独立「待你取舍 / 拍板」板块——DSH 提炼结构化选项、去重、人工鉴权、一键总结与一键拍板回流主脑', async () => {
+  const { dir, hub, runner, url, nodeId, humanHdrs } = await setupHubWithRunner();
+  try {
+    const { room } = hub.db.transaction(() =>
+      hub.rooms.openRoomInTx({
+        topic: '取舍拍板专属板块验证',
+        question: '架构选型存在路线分歧，请 DSH 提炼结构化取舍供人工选择',
+        playbook: 'roundtable',
+        unsealed: true,
+        maxRounds: 10,
+        participants: [
+          {
+            runId: 'seat_a',
+            taskId: 't_a',
+            nodeId,
+            profileId: 'antigravity-acp',
+            roleLabel: '① 架构师',
+            seatNumber: 1,
+            tool: 'antigravity',
+          },
+          {
+            runId: 'seat_b',
+            taskId: 't_b',
+            nodeId,
+            profileId: 'codex-app-server',
+            roleLabel: '② 主程',
+            seatNumber: 2,
+            tool: 'codex',
+          },
+        ],
+      })
+    );
+
+    const execAction = (
+      hub as unknown as {
+        executeBrainAction: (
+          rm: typeof room,
+          req: { requestId?: string; triggerKind: string; userMessage?: string },
+          action: Record<string, unknown>
+        ) => Promise<{ ok: boolean; detail?: string }>;
+      }
+    ).executeBrainAction.bind(hub);
+
+    // 1. DSH 主脑通过 escalate_human 写入结构化取舍卡片（带利弊与推荐项）
+    const r1 = await execAction(
+      room,
+      { requestId: 'brq_dec_1', triggerKind: 'human_chat', userMessage: '请总结取舍项' },
+      {
+        type: 'escalate_human',
+        doorType: 'one_way',
+        irreversibleNote: '一旦引入 Redis 常驻依赖，后续离线迁移与 Windows 单机打包成本不可逆上升',
+        title: '缓存层技术路线取舍',
+        reason: '成员对本机内存开销与吞吐有分歧，需要操作者拍板路线',
+        recommendedOptionId: 'B',
+        recommendationReason: '本机 16GB RAM 约束下，SQLite WAL 零额外部署成本且最稳',
+        netOutcome: '零新增常驻进程，直接复用现有 SQLite 稳步上线',
+        options: [
+          {
+            id: 'A',
+            label: '引入 Redis 独立进程',
+            summary: '读写延迟最低，但增加本地常驻进程',
+            pros: '高并发吞吐更强',
+            cons: 'Windows 维护复杂且占用常驻内存',
+            effort: '高代价',
+            completeness: '9/10',
+            supporters: '🔥破局红队',
+          },
+          {
+            id: 'B',
+            label: '继续使用 SQLite WAL + 内存 LRU',
+            summary: '零新增依赖，完全本地轻量可控',
+            pros: '零额外依赖、省内存',
+            cons: '极端并发写入上限略低',
+            effort: '低代价',
+            completeness: '8/10',
+            supporters: '⚙️硬核主程',
+            recommended: true,
+          },
+        ],
+      }
+    );
+    assert.equal(r1.ok, true);
+
+    const roomAfter1 = hub.rooms.getRoom(room.roomId)!;
+    assert.equal(roomAfter1.decisions?.length, 1);
+    const card1 = roomAfter1.decisions![0]!;
+    assert.equal(card1.title, '缓存层技术路线取舍');
+    assert.equal(card1.status, 'open');
+    assert.equal(card1.options.length, 2);
+    assert.equal(card1.recommendedOptionId, 'B');
+    assert.equal(card1.doorType, 'one_way');
+    assert.match(card1.irreversibleNote ?? '', /不可逆/);
+    assert.match(card1.netOutcome ?? '', /零新增常驻进程/);
+    assert.equal(card1.options[1]?.recommended, true);
+    assert.equal(card1.options[1]?.effort, '低代价');
+    assert.equal(card1.options[1]?.supporters, '⚙️硬核主程');
+
+    // 2. 同标题重复 escalate_human 应就地更新去重，不刷屏重复卡片
+    const r1Dup = await execAction(
+      roomAfter1,
+      { requestId: 'brq_dec_2', triggerKind: 'human_chat' },
+      {
+        type: 'escalate_human',
+        title: '缓存层技术路线取舍',
+        reason: '补充说明：已核实本机可用内存余量',
+        options: card1.options,
+        recommendedOptionId: 'B',
+      }
+    );
+    assert.equal(r1Dup.ok, true);
+    const roomAfterDup = hub.rooms.getRoom(room.roomId)!;
+    assert.equal(roomAfterDup.decisions?.length, 1, '同标题未决卡片必须去重更新');
+    assert.equal(roomAfterDup.decisions![0]!.decisionId, card1.decisionId);
+    assert.match(roomAfterDup.decisions![0]!.summary, /补充说明/);
+
+    // 3. 主脑 Prompt 必须注入当前 open 取舍项，防止反复问同一问题
+    const promptWithDec = buildRoomBrainPrompt({
+      room: roomAfterDup,
+      triggerKind: 'human_chat',
+      userMessage: '现在还有什么需要我定？',
+      turns: [],
+      relays: [],
+      tasks: [],
+      hasPendingDraft: false,
+    });
+    assert.match(promptWithDec, /当前待操作者取舍\/拍板卡片/);
+    assert.match(promptWithDec, /单向门·不可逆/);
+    assert.match(promptWithDec, /缓存层技术路线取舍/);
+    assert.match(promptWithDec, /金字塔 BLUF 原则/);
+    assert.match(promptWithDec, /单\/双向门铁律/);
+
+    // 4. 非人工鉴权访问 /decisions/summarize 与 /decisions/:id/decide 必须 403
+    const unauthSum = await fetch(`${url}/api/rooms/${room.roomId}/decisions/summarize`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(unauthSum.status, 403);
+
+    const unauthDec = await fetch(`${url}/api/rooms/${room.roomId}/decisions/${card1.decisionId}/decide`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'decide', optionId: 'B' }),
+    });
+    assert.equal(unauthDec.status, 403);
+
+    // 5. 人工一键「让 DSH 总结取舍项」应入队主脑请求
+    const sumRes = await fetch(`${url}/api/rooms/${room.roomId}/decisions/summarize`, {
+      method: 'POST',
+      headers: { ...humanHdrs, 'content-type': 'application/json' },
+      body: JSON.stringify({ focus: '性能与内存取舍' }),
+    });
+    assert.equal(sumRes.status, 200);
+    const sumBody = (await sumRes.json()) as { ok: boolean; request?: { requestId: string; userMessage?: string } };
+    assert.equal(sumBody.ok, true);
+    assert.ok(sumBody.request?.requestId);
+    assert.match(sumBody.request?.userMessage ?? '', /escalate_human/);
+
+    // 6. 人工确认执行当前版本的方案 B，并附补充要求。
+    const decRes = await fetch(`${url}/api/rooms/${room.roomId}/decisions/${card1.decisionId}/decide`, {
+      method: 'POST',
+      headers: { ...humanHdrs, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        action: 'execute', confirmed: true, expectedVersion: roomAfterDup.decisions![0]!.version,
+        optionId: 'B',
+        customDecisionText: '优先控制本机 16GB 内存，LRU 上限设为 500 条',
+      }),
+    });
+    assert.equal(decRes.status, 200);
+    const decBody = (await decRes.json()) as {
+      ok: boolean;
+      decision: { status: string; chosenOptionId?: string; chosenLabel?: string; customDecisionText?: string };
+      brainRequest?: { requestId: string; userMessage?: string };
+    };
+    assert.equal(decBody.ok, true);
+    assert.equal(decBody.decision.status, 'decided');
+    assert.equal(decBody.decision.chosenOptionId, 'B');
+    assert.match(decBody.decision.chosenLabel ?? '', /SQLite WAL/);
+    assert.match(decBody.decision.customDecisionText ?? '', /500 条/);
+    assert.ok(decBody.brainRequest?.requestId, '拍板确认后必须自动入队主脑执行请求');
+    const req = hub.db.db.prepare('SELECT trigger_kind, user_message FROM room_brain_requests WHERE request_id = ?')
+      .get(decBody.brainRequest!.requestId) as { trigger_kind: string; user_message: string };
+    assert.equal(req.trigger_kind, 'decision_execute');
+    assert.match(req.user_message, /缓存层技术路线取舍/);
+
+    // 7. 关闭（dismiss）另一张卡片时不触发主脑唤醒
+    const second = hub.rooms.upsertDecisionCard({
+      roomId: room.roomId,
+      source: 'discussion_escalate',
+      title: '次要命名风格取舍',
+      summary: '纯命名偏好，可暂不处理',
+      options: [
+        { id: 'A', label: '短横线命名' },
+        { id: 'B', label: '驼峰命名' },
+      ],
+      createdBy: 'brain',
+    });
+    const dismissRes = await fetch(`${url}/api/rooms/${room.roomId}/decisions/${second.decision.decisionId}/decide`, {
+      method: 'POST',
+      headers: { ...humanHdrs, 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'dismiss', expectedVersion: second.decision.version }),
+    });
+    assert.equal(dismissRes.status, 200);
+    const dismissBody = (await dismissRes.json()) as {
+      ok: boolean;
+      decision: { status: string };
+      brainRequest?: unknown;
+    };
+    assert.equal(dismissBody.decision.status, 'dismissed');
+    assert.equal(dismissBody.brainRequest, undefined);
+  } finally {
+    await runner.stop();
+    await hub.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('E2E-8: 工作台本地图片直出端点 GET /api/sessions/image——强制人工鉴权、扩展名白名单、PNG 字节直出、ETag 304 与 SVG 沙箱头', async () => {
+  const { dir, hub, runner, url, nodeId, humanHdrs } = await setupHubWithRunner();
+  try {
+    const imgDir = join(dir, 'codex-imgs');
+    mkdirSync(imgDir, { recursive: true });
+    const png1x1 = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+      'base64'
+    );
+    const pngPath = join(imgDir, 'codex-out.png');
+    const svgPath = join(imgDir, 'logo.svg');
+    const secretPath = join(imgDir, '.env');
+    writeFileSync(pngPath, png1x1);
+    writeFileSync(svgPath, '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>');
+    writeFileSync(secretPath, 'TOKEN=secret');
+
+    // 1. 未认证必须 401
+    const unauth = await fetch(
+      `${url}/api/sessions/image?nodeId=${encodeURIComponent(nodeId)}&path=${encodeURIComponent(pngPath)}`
+    );
+    assert.equal(unauth.status, 401);
+
+    // 2. 非图片敏感文件（.env）必须 400 拒绝
+    const badExt = await fetch(
+      `${url}/api/sessions/image?nodeId=${encodeURIComponent(nodeId)}&path=${encodeURIComponent(secretPath)}`,
+      { headers: humanHdrs }
+    );
+    assert.equal(badExt.status, 400);
+
+    // 3. 合法 PNG（支持尖括号 <C:/...> 写法）返回 200 + image/png + nosniff + 逐字节一致
+    const wrappedPath = `<${pngPath.replace(/\\/g, '/')}>`;
+    const okPng = await fetch(
+      `${url}/api/sessions/image?nodeId=${encodeURIComponent(nodeId)}&path=${encodeURIComponent(wrappedPath)}`,
+      { headers: humanHdrs }
+    );
+    assert.equal(okPng.status, 200);
+    assert.equal(okPng.headers.get('content-type'), 'image/png');
+    assert.equal(okPng.headers.get('x-content-type-options'), 'nosniff');
+    const etag = okPng.headers.get('etag');
+    assert.ok(etag);
+    const gotBuf = Buffer.from(await okPng.arrayBuffer());
+    assert.equal(gotBuf.equals(png1x1), true, '返回的 PNG 二进制必须与落盘文件逐字节一致');
+
+    // 4. 带相同 ETag 命中 304 缓存
+    const cached = await fetch(
+      `${url}/api/sessions/image?nodeId=${encodeURIComponent(nodeId)}&path=${encodeURIComponent(wrappedPath)}`,
+      { headers: { ...humanHdrs, 'If-None-Match': etag! } }
+    );
+    assert.equal(cached.status, 304);
+
+    // 5. SVG 必须附带严格 CSP sandbox 头防止脚本执行
+    const okSvg = await fetch(
+      `${url}/api/sessions/image?nodeId=${encodeURIComponent(nodeId)}&path=${encodeURIComponent(svgPath)}`,
+      { headers: humanHdrs }
+    );
+    assert.equal(okSvg.status, 200);
+    assert.equal(okSvg.headers.get('content-type'), 'image/svg+xml');
+    assert.match(okSvg.headers.get('content-security-policy') ?? '', /sandbox/);
+  } finally {
+    await runner.stop();
+    await hub.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('E2E-9: 战术角色与一键阵型建群——持久化、破局红队只读防误派、每轮 Prompt 纪律注入、主脑感知与同群新话题继承', async () => {
+  const { dir, hub, runner, url, nodeId, humanHdrs } = await setupHubWithRunner();
+  try {
+    // 屏蔽真实外部工具调度，专注验证建群落盘、Prompt 注入、主脑感知与同群继承
+    (hub as unknown as { driveGroupChatNextSpeaker: () => Promise<void> }).driveGroupChatNextSpeaker = async () => {};
+
+    const createRes = await fetch(`${url}/api/rooms/group`, {
+      method: 'POST',
+      headers: { ...humanHdrs, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        topic: '新商业模式破局辩论',
+        squadPreset: 'breakthrough_debate',
+        maxRounds: 10,
+        members: [
+          {
+            nodeId,
+            tool: 'opencode',
+            roleLabel: 'Grok 破局席',
+            tacticalRole: 'red_team',
+            roleBrief: '专攻冷启动商业模式死穴',
+            model: 'grok-4.7',
+          },
+          {
+            nodeId,
+            tool: 'codex',
+            roleLabel: 'Codex 主程席',
+            tacticalRole: 'builder',
+          },
+          {
+            nodeId,
+            tool: 'antigravity',
+            roleLabel: 'Anti 整合席',
+            tacticalRole: 'integrator',
+          },
+        ],
+      }),
+    });
+    assert.equal(createRes.status, 200);
+    const created = (await createRes.json()) as {
+      room: {
+        roomId: string;
+        squadPreset?: string;
+        participants: Array<{
+          runId: string;
+          roleLabel: string;
+          tacticalRole?: string;
+          roleBrief?: string;
+          memberDefaults?: { allowWriteDefault: boolean; roleKind: string };
+        }>;
+      };
+    };
+    const rm = hub.rooms.getRoom(created.room.roomId)!;
+    assert.equal(rm.squadPreset, 'breakthrough_debate');
+    assert.equal(rm.participants.length, 3);
+    assert.equal(rm.participants[0]?.tacticalRole, 'red_team');
+    assert.equal(rm.participants[0]?.roleBrief, '专攻冷启动商业模式死穴');
+    assert.equal(
+      rm.participants[0]?.memberDefaults?.allowWriteDefault,
+      false,
+      '破局红队默认应为只读审计权限，防止主脑误派重型写代码活'
+    );
+    assert.equal(rm.participants[1]?.tacticalRole, 'builder');
+    assert.equal(rm.participants[1]?.memberDefaults?.allowWriteDefault, true);
+    assert.equal(rm.participants[2]?.tacticalRole, 'integrator');
+
+    // 2. 验证第 1 席（破局红队）的自动发言 Prompt 注入了阵型导向、红队纪律与附加职责说明
+    const turnPrompt = buildAutoDialoguePrompt({
+      room: rm,
+      speakerLabel: rm.participants[0]!.roleLabel,
+      peerLabel: rm.participants[1]!.roleLabel,
+      historyTurns: [],
+    });
+    assert.match(turnPrompt, /破局辩论阵型/);
+    assert.match(turnPrompt, /你的战术角色：🔥 破局红队/);
+    assert.match(turnPrompt, /死亡预演/);
+    assert.match(turnPrompt, /专攻冷启动商业模式死穴/);
+
+    // 3. 验证 DSH 主脑 Prompt 完整感知阵型与每位成员的战术角色
+    const brainPrompt = buildRoomBrainPrompt({
+      room: rm,
+      triggerKind: 'human_chat',
+      userMessage: '总结一下红队和主程的分歧',
+      turns: [],
+      relays: [],
+      tasks: [],
+      hasPendingDraft: false,
+    });
+    assert.match(brainPrompt, /阵型: 破局辩论组/);
+    assert.match(brainPrompt, /战术角色=🔥破局红队/);
+    assert.match(brainPrompt, /战术角色=⚙️硬核主程/);
+    assert.match(brainPrompt, /战术角色=🧭全局整合手/);
+
+    // 4. 同群开新话题（仅传 sourceRoomId，不重传 members 与 squadPreset）必须自动继承阵型与战术角色
+    const followRes = await fetch(`${url}/api/rooms/group`, {
+      method: 'POST',
+      headers: { ...humanHdrs, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        topic: '二期定价策略复盘',
+        sourceRoomId: rm.roomId,
+      }),
+    });
+    assert.equal(followRes.status, 200);
+    const followBody = (await followRes.json()) as { room: { roomId: string } };
+    const rm2 = hub.rooms.getRoom(followBody.room.roomId)!;
+    assert.equal(rm2.squadPreset, 'breakthrough_debate');
+    assert.deepEqual(
+      rm2.participants.map((p) => p.tacticalRole),
+      ['red_team', 'builder', 'integrator']
+    );
+  } finally {
+    await runner.stop();
+    await hub.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('E2E-10: Grok Build 一等席位建群（默认破局红队/只读权限/grok-build-acp/xai-cursor 池）与 Free 额度/鉴权报错分档', async () => {
+  const { dir, hub, runner, url, nodeId, humanHdrs } = await setupHubWithRunner();
+  try {
+    (hub as unknown as { driveGroupChatNextSpeaker: () => Promise<void> }).driveGroupChatNextSpeaker = async () => {};
+
+    const createRes = await fetch(`${url}/api/rooms/group`, {
+      method: 'POST',
+      headers: { ...humanHdrs, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        topic: 'Grok Build 红队接入验证',
+        members: [
+          { nodeId, tool: 'grok', roleLabel: 'Grok Build 红队', model: 'grok-4.7' },
+          { nodeId, tool: 'codex', roleLabel: 'Codex 主程' },
+        ],
+      }),
+    });
+    assert.equal(createRes.status, 200);
+    const created = (await createRes.json()) as { room: { roomId: string } };
+    const rm = hub.rooms.getRoom(created.room.roomId)!;
+    const grokSeat = rm.participants[0]!;
+    assert.equal(grokSeat.tool, 'grok');
+    assert.equal(grokSeat.profileId, 'grok-build-acp');
+    assert.equal(grokSeat.tacticalRole, 'red_team', '未显式传 tacticalRole 时 Grok 成员应自动归位破局红队');
+    assert.equal(grokSeat.memberDefaults?.allowWriteDefault, false, 'Grok 默认破局红队应锁定只读审计权限');
+    assert.equal(resolveProviderGroup(grokSeat), 'xai-cursor');
+    assert.deepEqual(resolveQuotaPoolKey(grokSeat), {
+      poolKey: 'xai-cursor:grok',
+      providerGroup: 'xai-cursor',
+      modelFamily: 'grok',
+    });
+
+    const freeLimit = classifyChannelFailure(
+      "ActionRequiredError: You've hit your usage limit. Get Cursor Pro for more Agent usage, unlimited Tab, and more."
+    );
+    assert.equal(freeLimit.reason, 'quota_exhausted');
+    assert.equal(freeLimit.maxRetries, 0);
+    assert.match(freeLimit.label, /额度用尽/);
+
+    const freeModelGate = classifyChannelFailure(
+      'Model unavailable on Free. Free includes Grok 4.7, Grok 4.6, and Auto with fixed settings.'
+    );
+    assert.equal(freeModelGate.reason, 'quota_exhausted');
+    assert.equal(freeModelGate.maxRetries, 0);
+
+    const grokAuth = classifyChannelFailure("Authentication required. Run 'agent login' or set CURSOR_API_KEY.");
+    assert.equal(grokAuth.reason, 'disconnected');
+    assert.equal(grokAuth.maxRetries, 0);
+    assert.match(grokAuth.label, /Grok Build 未登录/);
   } finally {
     await runner.stop();
     await hub.stop();

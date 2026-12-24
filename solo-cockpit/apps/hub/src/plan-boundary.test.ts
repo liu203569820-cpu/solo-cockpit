@@ -88,8 +88,13 @@ test('changing an accepted upstream definition blocks downstream until the chang
     assert.deepEqual(changed.handoffHistory, accepted.handoffHistory);
     assert.equal(f.reconcile().find(item => item.taskId === f.b.taskId)?.status, 'waiting_dependency');
     assert.equal(f.approve().find(item => item.taskId === f.b.taskId)?.status, 'waiting_dependency');
-    const reviewed = f.studio.reviewTask({ roomId: f.room.roomId, taskId: f.a.taskId, handoffRev: 1,
-      reviewerRunId: 'reviewer', reviewerLabel: 'Review', verdict: 'approved' }).task;
+    const review = { roomId: f.room.roomId, taskId: f.a.taskId, handoffRev: 1,
+      reviewerRunId: 'reviewer', reviewerLabel: 'Review', verdict: 'approved' as const };
+    assert.throws(() => f.studio.reviewTask(review), /已有验收结论/);
+    assert.throws(() => f.studio.reviewTask({ ...review, expectedTaskRevision: accepted.revision }), /任务已更新/);
+    const expectedTaskRevision = f.studio.getTask(f.a.taskId)!.revision;
+    const reviewed = f.studio.reviewTask({ ...review, expectedTaskRevision }).task;
+    assert.throws(() => f.studio.reviewTask({ ...review, expectedTaskRevision: reviewed.revision }), /已有验收结论/);
     assert.equal(studioTaskAccepted(reviewed), true);
     assert.notEqual(reviewed.acceptedDefinitionDigest, accepted.acceptedDefinitionDigest);
     assert.equal(reviewed.reviews.at(-1)?.acceptedDefinitionDigest, reviewed.acceptedDefinitionDigest);

@@ -16,6 +16,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import {
+  type ExternalChatImageItem,
   type ExternalChatMessage,
   type ExternalChatToolItem,
   type ExternalSessionDetail,
@@ -30,12 +31,102 @@ import {
 } from '@cockpit/contracts';
 
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
-const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg']);
+const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.ico', '.avif', '.svg']);
+const IMAGE_MIME_BY_EXT: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.bmp': 'image/bmp',
+  '.ico': 'image/x-icon',
+  '.avif': 'image/avif',
+  '.svg': 'image/svg+xml',
+};
+const MAX_LOCAL_IMAGE_BYTES = 15 * 1024 * 1024;
 const CODE_EXTS = new Set([
   '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.py', '.go', '.rs', '.java', '.c', '.cpp', '.h',
   '.cs', '.css', '.scss', '.html', '.sql', '.sh', '.ps1', '.bat', '.cmd', '.yml', '.yaml', '.toml',
 ]);
 const BLOCKED_SECRET_FILE = /(^|[\\/])(\.env(\..+)?|id_rsa|id_ed25519|.*\.(pem|key|p12|pfx))$/i;
+
+/** 将 file:///、尖括号 <C:/...>、前导斜杠 /C:/... 或相对路径归一化为本机绝对路径 */
+export function normalizeLocalFilePath(rawPath: string, cwd?: string): string {
+  let s = (rawPath || '').trim();
+  if (!s) return '';
+  // 去掉 Codex Markdown 常见的 <...> 或引号包裹
+  if ((s.startsWith('<') && s.endsWith('>')) || (s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    s = s.slice(1, -1).trim();
+  }
+  // 去掉可选查询串/锚点（保留 Windows 盘符冒号）
+  s = s.replace(/[?#].*$/, '').trim();
+  if (/^file:\/\//i.test(s)) {
+    try {
+      s = fileURLToPath(s);
+    } catch {
+      s = s.replace(/^file:\/\/\/?/i, '');
+      try {
+        s = decodeURIComponent(s);
+      } catch {
+        // ignore malformed percent sequence
+      }
+    }
+  } else if (/%[0-9a-fA-F]{2}/.test(s) && !existsSync(s)) {
+    try {
+      const decoded = decodeURIComponent(s);
+      if (decoded) s = decoded;
+    } catch {
+      // ignore
+    }
+  }
+  s = s.replace(/^\\\\\?\\/, '');
+  // 兼容 Codex 输出的 /C:/Users/... 形式
+  if (/^\/[A-Za-z]:[\\/]/.test(s)) {
+    s = s.slice(1);
+  }
+  // 去掉非图片代码链接末尾的 :123 或 :123:45 行号后缀
+  if (/:(\d+)(?::\d+)?$/.test(s) && !existsSync(s)) {
+    s = s.replace(/:(\d+)(?::\d+)?$/, '');
+  }
+  if (!s || s.length > 512 || /[\0<>|*]/.test(s)) return '';
+  if (isAbsolute(s) || /^[A-Za-z]:[\\/]/.test(s)) {
+    return resolve(s);
+  }
+  if (cwd && cwd.trim()) {
+    return resolve(cwd, s);
+  }
+  return '';
+}
+
+/** 从 Markdown 回复中提取本地图片路径（支持 ![](...)、[文字](<C:/...png>) 与绝对路径） */
+function extractImagePathsFromMarkdown(text: string, cwd?: string): string[] {
+  if (!text) return [];
+  const found: string[] = [];
+  const seen = new Set<string>();
+  const tryAdd = (raw: string) => {
+    const abs = normalizeLocalFilePath(raw, cwd);
+    if (!abs) return;
+    if (!IMAGE_EXTS.has(extname(abs).toLowerCase())) return;
+    const k = abs.toLowerCase();
+    if (seen.has(k)) return;
+    seen.add(k);
+    found.push(abs);
+  };
+  // 1. ![alt](<path>) / [label](<path>) 或不带尖括号的本地路径
+  const mdLinkRe = /!?\[[^\]]*\]\((?:<([^>\n]+)>|([^)\s]+))\)/g;
+  let m: RegExpExecArray | null;
+  while ((m = mdLinkRe.exec(text)) !== null) {
+    const target = (m[1] ?? m[2] ?? '').trim();
+    if (!target || /^https?:\/\//i.test(target) || /^data:/i.test(target)) continue;
+    tryAdd(target);
+  }
+  // 2. 独立/反引号中的 Windows 绝对图片路径（排除 file:/// 尾部误匹配）
+  const winImgRe = /(?<![A-Za-z0-9_])[A-Za-z]:[\\/](?!\/)[^\s"'`<>|*?()[\]]+\.(?:png|jpe?g|webp|gif|bmp|ico|avif|svg)/gi;
+  while ((m = winImgRe.exec(text)) !== null) {
+    tryAdd(m[0]);
+  }
+  return found;
+}
 
 function classifyArtifactKind(filePath: string): SessionArtifactItem['kind'] {
   const ext = extname(filePath).toLowerCase();
@@ -205,8 +296,7 @@ function addArtifactCandidate(
   status: SessionArtifactItem['status'],
   out: Map<string, SessionArtifactItem>
 ): void {
-  if (!rawPath || rawPath.length > 320 || /[\0<>|*]/.test(rawPath)) return;
-  const abs = isAbsolute(rawPath) ? resolve(rawPath) : cwd ? resolve(cwd, rawPath) : '';
+  const abs = normalizeLocalFilePath(rawPath, cwd);
   if (!abs) return;
   const normKey = abs.toLowerCase();
   if (out.has(normKey)) return;
@@ -632,6 +722,18 @@ export function formatModelLabel(raw?: string | null): string | undefined {
     return `GPT-${m[1]} ${suffix}`;
   }
   if (s.toLowerCase() === 'deepseek-flash') return 'DeepSeek Flash';
+  const grokCore = s.replace(/\[[^\]]*\]$/, '');
+  if (/^grok-(\d+(?:\.\d+)?)(?:-(.+))?$/i.test(grokCore)) {
+    const m = grokCore.match(/^grok-(\d+(?:\.\d+)?)(?:-(.+))?$/i)!;
+    const suffix = m[2]
+      ? ' ' +
+        m[2]
+          .split('-')
+          .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+          .join(' ')
+      : '';
+    return `Grok ${m[1]}${suffix}`;
+  }
   const agyFmt = formatAntigravityModelAndEffort(s);
   if (agyFmt.model) return agyFmt.model;
   return s;
@@ -1218,7 +1320,7 @@ function parseCodexRolloutWindow(
   interface RawEntry {
     id: string;
     ts: number;
-    kind: 'user' | 'assistant' | 'compaction' | 'command' | 'subagent' | 'mcp' | 'file_change' | 'sleep';
+    kind: 'user' | 'assistant' | 'compaction' | 'command' | 'subagent' | 'mcp' | 'file_change' | 'sleep' | 'image_gen' | 'image_view';
     text: string;
     detail?: string;
     durationMs?: number;
@@ -1226,6 +1328,9 @@ function parseCodexRolloutWindow(
     agentName?: string;
     serverName?: string;
     files?: string[];
+    imagePath?: string;
+    imageLabel?: string;
+    imagePrompt?: string;
   }
 
   const structuredEntries: RawEntry[] = [];
@@ -1297,6 +1402,9 @@ function parseCodexRolloutWindow(
       const plain = text || (typeof item.text === 'string' ? item.text.trim() : '');
       if (plain) {
         lastSleepActive = false;
+        for (const imgAbs of extractImagePathsFromMarkdown(plain, cwd)) {
+          addArtifactCandidate(imgAbs, cwd, 'created', artifacts);
+        }
         structuredEntries.push({ id: String(item.id ?? `a_${structuredEntries.length}`), ts, kind: 'assistant', text: plain });
       }
     } else if (itype === 'ContextCompaction') {
@@ -1395,10 +1503,43 @@ function parseCodexRolloutWindow(
       }
     } else if (itype === 'Extension' && item.kind === 'clock.sleep') {
       lastSleepActive = false;
+    } else if (itype === 'Extension' && item.kind === 'image_gen.generation') {
+      lastSleepActive = false;
+      const savedRaw = typeof item.savedPath === 'string' ? item.savedPath : typeof item.saved_path === 'string' ? item.saved_path : '';
+      const imgAbs = normalizeLocalFilePath(savedRaw, cwd);
+      if (imgAbs && IMAGE_EXTS.has(extname(imgAbs).toLowerCase())) {
+        addArtifactCandidate(imgAbs, cwd, 'created', artifacts);
+        structuredEntries.push({
+          id: String(item.id ?? `imggen_${structuredEntries.length}`),
+          ts,
+          kind: 'image_gen',
+          text: `Codex 生成图片 · ${basename(imgAbs)}`,
+          imagePath: imgAbs,
+          imageLabel: basename(imgAbs),
+          imagePrompt: typeof item.revisedPrompt === 'string' ? item.revisedPrompt.slice(0, 220) : undefined,
+          ok: item.status !== 'failed',
+        });
+      }
+    } else if (itype === 'ImageView') {
+      const imgAbs = normalizeLocalFilePath(typeof item.path === 'string' ? item.path : '', cwd);
+      if (imgAbs && IMAGE_EXTS.has(extname(imgAbs).toLowerCase())) {
+        addArtifactCandidate(imgAbs, cwd, 'referenced', artifacts);
+        structuredEntries.push({
+          id: String(item.id ?? `imgview_${structuredEntries.length}`),
+          ts,
+          kind: 'image_view',
+          text: basename(imgAbs),
+          imagePath: imgAbs,
+          imageLabel: basename(imgAbs),
+          ok: true,
+        });
+      }
     }
   }
 
-  const hasStructuredChat = structuredEntries.some((e) => e.kind === 'user' || e.kind === 'assistant');
+  const hasStructuredChat = structuredEntries.some(
+    (e) => e.kind === 'user' || e.kind === 'assistant' || e.kind === 'image_gen'
+  );
   if (!hasStructuredChat) {
     return { messages: [], artifacts, model: detectedModel, usedStructuredItems: false };
   }
@@ -1504,21 +1645,77 @@ function parseCodexRolloutWindow(
     actBucket = [];
   };
 
+  let pendingImages: ExternalChatImageItem[] = [];
+  let pendingImageTs = fallbackTs;
+
+  const pushPendingImage = (entry: RawEntry) => {
+    if (!entry.imagePath) return;
+    const key = entry.imagePath.toLowerCase();
+    const src: ExternalChatImageItem['source'] = entry.kind === 'image_gen' ? 'image_gen' : 'image_view';
+    const existingIdx = pendingImages.findIndex((x) => x.path.toLowerCase() === key);
+    if (existingIdx >= 0) {
+      if (src === 'image_gen') {
+        pendingImages[existingIdx] = {
+          path: entry.imagePath,
+          label: entry.imageLabel ?? basename(entry.imagePath),
+          source: 'image_gen',
+          prompt: entry.imagePrompt ?? pendingImages[existingIdx]!.prompt,
+        };
+      }
+      return;
+    }
+    pendingImages.push({
+      path: entry.imagePath,
+      label: entry.imageLabel ?? basename(entry.imagePath),
+      source: src,
+      prompt: entry.imagePrompt,
+    });
+    pendingImageTs = entry.ts;
+  };
+
+  const flushOrphanImages = () => {
+    if (pendingImages.length === 0) return;
+    const imgs = pendingImages;
+    pendingImages = [];
+    messages.push({
+      id: `img_gallery_${messages.length}_${pendingImageTs}`,
+      role: 'assistant',
+      kind: 'chat',
+      text: imgs.some((x) => x.source === 'image_gen') ? '已生成图片：' : '已查看图片：',
+      images: imgs,
+      ts: pendingImageTs,
+    });
+  };
+
   for (const e of structuredEntries) {
     if (e.kind === 'user') {
       flushActivities();
+      flushOrphanImages();
       messages.push({ id: e.id, role: 'user', kind: 'chat', text: e.text, ts: e.ts });
     } else if (e.kind === 'assistant') {
       flushActivities();
-      messages.push({ id: e.id, role: 'assistant', kind: 'chat', text: e.text, ts: e.ts });
+      const attached = pendingImages.length > 0 ? pendingImages : undefined;
+      pendingImages = [];
+      messages.push({
+        id: e.id,
+        role: 'assistant',
+        kind: 'chat',
+        text: e.text,
+        images: attached,
+        ts: e.ts,
+      });
     } else if (e.kind === 'compaction') {
       flushActivities();
+      flushOrphanImages();
       messages.push({ id: e.id, role: 'system', kind: 'compaction', text: e.text || '上下文已自动压缩', ts: e.ts });
+    } else if (e.kind === 'image_gen' || e.kind === 'image_view') {
+      pushPendingImage(e);
     } else {
       actBucket.push(e);
     }
   }
   flushActivities();
+  flushOrphanImages();
 
   // 若会话此刻正在运行，末尾补一条实时进行中活动行（就像截图底部 "正在运行 Get-Process ..."）
   if (isRunning) {
@@ -2082,6 +2279,612 @@ function parseClaudeSession(
       artifacts: [...artifacts.values()],
       hasMore: messages.length > limit,
     },
+  };
+}
+
+/** 清理 Grok Build / Cursor agent-transcripts 中包裹用户提问的 <timestamp> / <user_query> 标签 */
+export function cleanGrokUserQueryText(raw: string): string {
+  if (!raw) return '';
+  let text = raw.replace(/<timestamp>[\s\S]*?<\/timestamp>/gi, '');
+  const uqMatch = text.match(/<user_query>\s*([\s\S]*?)\s*<\/user_query>/i);
+  if (uqMatch && typeof uqMatch[1] === 'string') {
+    text = uqMatch[1];
+  } else {
+    text = text.replace(/<\/?user_query>/gi, '');
+  }
+  return text.replace(/^\s+|\s+$/g, '');
+}
+
+function getGrokBuildStateDbPath(): string {
+  const override = process.env.COCKPIT_CURSOR_STATE_DB?.trim();
+  if (override) return override;
+  if (process.platform === 'win32') {
+    const appData = process.env.APPDATA ?? join(homedir(), 'AppData', 'Roaming');
+    return join(appData, 'Cursor', 'User', 'globalStorage', 'state.vscdb');
+  }
+  if (process.platform === 'darwin') {
+    return join(homedir(), 'Library', 'Application Support', 'Cursor', 'User', 'globalStorage', 'state.vscdb');
+  }
+  return join(homedir(), '.config', 'Cursor', 'User', 'globalStorage', 'state.vscdb');
+}
+
+function getGrokBuildProjectsDir(): string {
+  const override = process.env.COCKPIT_CURSOR_PROJECTS_DIR?.trim();
+  if (override) return override;
+  return join(homedir(), '.cursor', 'projects');
+}
+
+interface GrokTranscriptEntry {
+  composerId: string;
+  filePath: string;
+  projectSlug: string;
+  mtimeMs: number;
+  size: number;
+}
+
+function findGrokTranscriptFiles(projectsDir: string): Map<string, GrokTranscriptEntry> {
+  const map = new Map<string, GrokTranscriptEntry>();
+  if (!existsSync(projectsDir)) return map;
+  let projEntries;
+  try {
+    projEntries = readdirSync(projectsDir, { withFileTypes: true });
+  } catch {
+    return map;
+  }
+  for (const proj of projEntries) {
+    if (!proj.isDirectory()) continue;
+    const transcriptsDir = join(projectsDir, proj.name, 'agent-transcripts');
+    if (!existsSync(transcriptsDir)) continue;
+    let convEntries;
+    try {
+      convEntries = readdirSync(transcriptsDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const conv of convEntries) {
+      if (!conv.isDirectory()) continue;
+      const composerId = conv.name;
+      const jsonlPath = join(transcriptsDir, composerId, `${composerId}.jsonl`);
+      if (!existsSync(jsonlPath)) continue;
+      try {
+        const st = statSync(jsonlPath);
+        const existing = map.get(composerId);
+        if (!existing || st.mtimeMs > existing.mtimeMs) {
+          map.set(composerId, {
+            composerId,
+            filePath: jsonlPath,
+            projectSlug: proj.name,
+            mtimeMs: st.mtimeMs,
+            size: st.size,
+          });
+        }
+      } catch {
+        // ignore single unreadable file
+      }
+    }
+  }
+  return map;
+}
+
+function decodeCursorUriToPath(uri?: unknown): string {
+  if (typeof uri !== 'string' || !uri.trim()) return '';
+  const trimmed = uri.trim();
+  if (/^file:\/\//i.test(trimmed)) {
+    try {
+      return fileURLToPath(trimmed);
+    } catch {
+      return '';
+    }
+  }
+  return existsSync(trimmed) ? trimmed : '';
+}
+
+function decodeGrokCwd(
+  headerObj?: Record<string, unknown>,
+  composerDataObj?: Record<string, unknown>
+): string {
+  const repos = composerDataObj?.trackedGitRepos;
+  if (Array.isArray(repos)) {
+    for (const r of repos) {
+      const candidate = typeof r === 'string' ? r : typeof (r as { path?: unknown })?.path === 'string' ? (r as { path: string }).path : '';
+      if (candidate && existsSync(candidate)) return candidate;
+    }
+  }
+  const wsId1 = headerObj?.workspaceIdentifier as { uri?: unknown; path?: unknown } | undefined;
+  const wsId2 = composerDataObj?.workspaceIdentifier as { uri?: unknown; path?: unknown } | undefined;
+  for (const raw of [wsId1?.path, wsId2?.path, wsId1?.uri, wsId2?.uri]) {
+    const p = decodeCursorUriToPath(raw);
+    if (p) return p;
+  }
+  return '';
+}
+
+function classifyGrokToolKind(toolName: string): ExternalChatToolItem['kind'] {
+  const low = toolName.toLowerCase();
+  if (low.includes('shell') || low.includes('bash') || low.includes('terminal') || low.includes('command')) return 'command';
+  if (low.includes('edit') || low.includes('write') || low.includes('patch') || low.includes('delete') || low.includes('strreplace')) return 'file_change';
+  if (low.includes('mcp')) return 'mcp';
+  if (low.includes('task') || low.includes('subagent')) return 'subagent';
+  return 'tool';
+}
+
+function parseGrokTranscriptJsonl(
+  filePath: string,
+  cwd: string,
+  artifacts: Map<string, SessionArtifactItem>,
+  fallbackTs: number
+): ExternalChatMessage[] {
+  const messages: ExternalChatMessage[] = [];
+  let content = '';
+  try {
+    content = readFileSync(filePath, 'utf8');
+  } catch {
+    return messages;
+  }
+  const lines = content.split(/\r?\n/);
+  let idx = 0;
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    let obj: Record<string, unknown>;
+    try {
+      obj = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    const roleRaw = obj.role;
+    if (roleRaw !== 'user' && roleRaw !== 'assistant') continue;
+    const msgObj = (obj.message as Record<string, unknown> | undefined) ?? obj;
+    const parts = Array.isArray(msgObj.content)
+      ? (msgObj.content as Array<Record<string, unknown>>)
+      : typeof msgObj.content === 'string'
+        ? [{ type: 'text', text: msgObj.content }]
+        : [];
+    const texts: string[] = [];
+    const thoughts: string[] = [];
+    const tools: ExternalChatToolItem[] = [];
+    for (const part of parts) {
+      const pt = String(part.type ?? '');
+      if (pt === 'text' && typeof part.text === 'string') {
+        const cleaned = roleRaw === 'user' ? cleanGrokUserQueryText(part.text) : part.text.trim();
+        if (cleaned) texts.push(cleaned);
+      } else if (pt === 'thinking' && typeof part.thinking === 'string' && part.thinking.trim()) {
+        thoughts.push(part.thinking.trim());
+      } else if (pt === 'tool_use') {
+        const tName = String(part.name ?? 'tool');
+        const input = part.input as Record<string, unknown> | undefined;
+        if (input) collectPathCandidates(input, cwd, artifacts);
+        const summarySrc =
+          typeof input?.path === 'string'
+            ? input.path
+            : typeof input?.file_path === 'string'
+              ? input.file_path
+              : typeof input?.command === 'string'
+                ? input.command
+                : typeof input?.glob_pattern === 'string'
+                  ? input.glob_pattern
+                  : typeof input?.pattern === 'string'
+                    ? input.pattern
+                    : input
+                      ? JSON.stringify(input)
+                      : tName;
+        tools.push({
+          name: tName,
+          kind: classifyGrokToolKind(tName),
+          summary: redactText(summarySrc).slice(0, 140),
+          ok: true,
+        });
+      }
+    }
+    const text = texts.join('\n').trim();
+    if (!text && thoughts.length === 0 && tools.length === 0) continue;
+    const prev = messages[messages.length - 1];
+    // 合并连续的同轮 assistant 工具步骤与最终回复，避免一条对话被拆成十几条「（已执行工具调用）」碎片
+    if (roleRaw === 'assistant' && prev && prev.role === 'assistant') {
+      if (thoughts.length > 0) {
+        prev.thoughts = [prev.thoughts, redactText(thoughts.join('\n').trim())].filter(Boolean).join('\n');
+      }
+      if (tools.length > 0) {
+        prev.tools = [...(prev.tools ?? []), ...tools];
+      }
+      if (text) {
+        const clean = redactText(text);
+        prev.text = prev.text === '（已执行工具调用）' ? clean : `${prev.text}\n${clean}`.trim();
+      }
+      continue;
+    }
+    idx += 1;
+    const tsRaw = obj.timestamp ?? obj.ts ?? msgObj.timestamp;
+    const parsedTs =
+      typeof tsRaw === 'number'
+        ? tsRaw
+        : typeof tsRaw === 'string' && Number.isFinite(Date.parse(tsRaw))
+          ? Date.parse(tsRaw)
+          : fallbackTs + idx;
+    messages.push({
+      id: `grok_jl_${idx}`,
+      role: roleRaw,
+      text: redactText(text || '（已执行工具调用）'),
+      thoughts: thoughts.length > 0 ? redactText(thoughts.join('\n').trim()) : undefined,
+      tools: tools.length > 0 ? tools : undefined,
+      ts: parsedTs,
+    });
+  }
+  return messages;
+}
+
+function readGrokBubblesFromDb(
+  db: DatabaseSync,
+  composerId: string,
+  cwd: string,
+  artifacts: Map<string, SessionArtifactItem>
+): { messages: ExternalChatMessage[]; detectedModel?: string } {
+  const messages: ExternalChatMessage[] = [];
+  let detectedModel: string | undefined;
+  let rows: Array<{ key: string; value: string }> = [];
+  try {
+    rows = db
+      .prepare('SELECT key, value FROM cursorDiskKV WHERE key LIKE ?')
+      .all(`bubbleId:${composerId}:%`) as Array<{ key: string; value: string }>;
+  } catch {
+    return { messages };
+  }
+  interface ParsedBubble {
+    key: string;
+    baseId: string;
+    subOrder: number;
+    type: number;
+    text: string;
+    thinking: string;
+    ts: number;
+    modelName?: string;
+  }
+  const parsed: ParsedBubble[] = [];
+  for (const r of rows) {
+    try {
+      const obj = JSON.parse(r.value) as Record<string, unknown>;
+      const typeNum = Number(obj.type ?? 0);
+      if (typeNum !== 1 && typeNum !== 2) continue;
+      const bubbleId = String(obj.bubbleId ?? r.key.slice(`bubbleId:${composerId}:`.length));
+      const subMatch = bubbleId.match(/^(.*)\/s:(\d+)$/);
+      const baseId = subMatch ? subMatch[1]! : bubbleId;
+      const subOrder = subMatch ? Number(subMatch[2]) : -1;
+      const text = typeof obj.text === 'string' ? obj.text.trim() : '';
+      const thinkingObj = obj.thinking as { text?: unknown } | undefined;
+      const thinking = typeof thinkingObj?.text === 'string' ? thinkingObj.text.trim() : '';
+      const createdAt =
+        typeof obj.createdAt === 'number'
+          ? obj.createdAt
+          : typeof obj.createdAt === 'string' && Number.isFinite(Date.parse(obj.createdAt))
+            ? Date.parse(obj.createdAt)
+            : 0;
+      const modelInfo = obj.modelInfo as { modelName?: unknown } | undefined;
+      const modelName = typeof modelInfo?.modelName === 'string' ? modelInfo.modelName : undefined;
+      if (modelName) detectedModel = modelName;
+      if (Array.isArray(obj.relevantFiles)) {
+        for (const f of obj.relevantFiles) {
+          if (typeof f === 'string') addArtifactCandidate(f, cwd, 'referenced', artifacts);
+        }
+      }
+      if (!text && !thinking) continue;
+      parsed.push({ key: r.key, baseId, subOrder, type: typeNum, text, thinking, ts: createdAt, modelName });
+    } catch {
+      // skip corrupt bubble
+    }
+  }
+  parsed.sort((a, b) => a.ts - b.ts || a.subOrder - b.subOrder || a.key.localeCompare(b.key));
+  // 合并同一轮 assistant 子气泡（/s:0 思考 + /s:1 正文）
+  for (const b of parsed) {
+    const role: 'user' | 'assistant' = b.type === 1 ? 'user' : 'assistant';
+    const prev = messages[messages.length - 1];
+    if (role === 'assistant' && prev && prev.role === 'assistant' && prev.id === `grok_bb_${b.baseId}`) {
+      if (b.thinking) prev.thoughts = [prev.thoughts, redactText(b.thinking)].filter(Boolean).join('\n');
+      if (b.text) {
+        prev.text = prev.text === '（思考中）' ? redactText(b.text) : `${prev.text}\n${redactText(b.text)}`.trim();
+      }
+      if (b.ts > prev.ts) prev.ts = b.ts;
+    } else {
+      messages.push({
+        id: `grok_bb_${b.baseId}`,
+        role,
+        text: redactText(b.text || (b.thinking ? '（思考中）' : '')),
+        thoughts: b.thinking ? redactText(b.thinking) : undefined,
+        ts: b.ts || Date.now(),
+      });
+    }
+  }
+  return { messages, detectedModel };
+}
+
+/** 5. 双源 0-Token 扫描 Grok Build（Cursor 桌面端 state.vscdb + .cursor/projects agent-transcripts JSONL） */
+function listGrokBuildSessions(nodeId: string, nodeLabel: string, maxItems: number): ExternalSessionSummary[] {
+  const dbPath = getGrokBuildStateDbPath();
+  const projectsDir = getGrokBuildProjectsDir();
+  const transcripts = findGrokTranscriptFiles(projectsDir);
+  const results: ExternalSessionSummary[] = [];
+  const seen = new Set<string>();
+  const projectCtx = loadCodexProjectContext();
+
+  let db: DatabaseSync | null = null;
+  if (existsSync(dbPath)) {
+    try {
+      db = new DatabaseSync(dbPath, { readOnly: true });
+      const hasHeadersTable = db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'composerHeaders'")
+        .get() as { name?: string } | undefined;
+      if (hasHeadersTable?.name) {
+        const rows = db
+          .prepare(
+            `SELECT composerId, workspaceId, createdAt, lastUpdatedAt, isArchived, isSubagent, value
+             FROM composerHeaders
+             WHERE COALESCE(isArchived, 0) = 0 AND COALESCE(isSubagent, 0) = 0
+             ORDER BY COALESCE(lastUpdatedAt, createdAt, 0) DESC
+             LIMIT ?`
+          )
+          .all(Math.max(maxItems * 2, 40)) as Array<{
+          composerId: string;
+          workspaceId?: string;
+          createdAt?: number;
+          lastUpdatedAt?: number;
+          value?: string;
+        }>;
+
+        const composerDataStmt = db.prepare('SELECT value FROM cursorDiskKV WHERE key = ?');
+
+        for (const row of rows) {
+          if (results.length >= maxItems) break;
+          const id = (row.composerId || '').trim();
+          if (!id || id === 'empty-state-draft') continue;
+          let headerObj: Record<string, unknown> = {};
+          try {
+            headerObj = row.value ? (JSON.parse(row.value) as Record<string, unknown>) : {};
+          } catch {
+            // ignore
+          }
+          if (headerObj.isDraft === true || headerObj.isEphemeral === true || headerObj.isArchived === true) continue;
+
+          let composerDataObj: Record<string, unknown> | undefined;
+          try {
+            const cdRow = composerDataStmt.get(`composerData:${id}`) as { value?: string } | undefined;
+            if (cdRow?.value) composerDataObj = JSON.parse(cdRow.value) as Record<string, unknown>;
+          } catch {
+            // ignore
+          }
+
+          const transcript = transcripts.get(id);
+          const rawName = typeof headerObj.name === 'string' ? headerObj.name.trim() : '';
+          const subtitle = typeof headerObj.subtitle === 'string' ? headerObj.subtitle.trim() : '';
+          const hasActivity = Boolean(rawName || transcript || row.lastUpdatedAt);
+          if (!hasActivity) continue;
+
+          const cwd = decodeGrokCwd(headerObj, composerDataObj);
+          const proj = resolveProjectByCwd(projectCtx, cwd);
+          const modelConfig = composerDataObj?.modelConfig as { modelName?: unknown } | undefined;
+          const rawModel = typeof modelConfig?.modelName === 'string' ? modelConfig.modelName.trim() : undefined;
+
+          let messageCount = 0;
+          let preview: string | undefined = subtitle ? redactText(subtitle).slice(0, 80) : undefined;
+          let firstUserText = '';
+          const artifacts = new Map<string, SessionArtifactItem>();
+          if (transcript) {
+            const parsedMsgs = parseGrokTranscriptJsonl(transcript.filePath, cwd, artifacts, transcript.mtimeMs);
+            messageCount = parsedMsgs.length;
+            firstUserText = parsedMsgs.find((m) => m.role === 'user')?.text ?? '';
+            const meaningfulLast = [...parsedMsgs].reverse().find((m) => m.text && m.text !== '（已执行工具调用）');
+            if (meaningfulLast?.text) preview = meaningfulLast.text.slice(0, 80);
+          } else if (db) {
+            const bb = readGrokBubblesFromDb(db, id, cwd, artifacts);
+            messageCount = bb.messages.length;
+            firstUserText = bb.messages.find((m) => m.role === 'user')?.text ?? '';
+            const meaningfulLast = [...bb.messages].reverse().find((m) => m.text && m.text !== '（已执行工具调用）');
+            if (meaningfulLast?.text) preview = meaningfulLast.text.slice(0, 80);
+          }
+
+          const totalAdded = Number(headerObj.totalLinesAdded ?? composerDataObj?.totalLinesAdded ?? 0) || 0;
+          const totalRemoved = Number(headerObj.totalLinesRemoved ?? composerDataObj?.totalLinesRemoved ?? 0) || 0;
+          const diffStats: SessionDiffStats | undefined =
+            totalAdded > 0 || totalRemoved > 0
+              ? { files: Math.max(1, artifacts.size), added: totalAdded, removed: totalRemoved }
+              : undefined;
+
+          const createdAt = Number(row.createdAt ?? headerObj.createdAt ?? transcript?.mtimeMs ?? Date.now());
+          const updatedAt = Math.max(
+            Number(row.lastUpdatedAt ?? headerObj.lastUpdatedAt ?? createdAt),
+            transcript?.mtimeMs ?? 0
+          );
+          const displayTitle = cleanTitle(rawName || firstUserText || subtitle, `Grok Build ${id.slice(0, 8)}`);
+
+          seen.add(id);
+          results.push({
+            key: `${nodeId}:grok:${id}`,
+            nodeId,
+            nodeLabel,
+            tool: 'grok',
+            sessionId: id,
+            title: displayTitle,
+            cwd,
+            projectId: proj?.projectId,
+            projectName: proj?.projectName,
+            projectPosition: proj?.projectPosition,
+            model: formatModelLabel(rawModel) ?? 'Grok Build',
+            rawModel,
+            accessMode: typeof headerObj.unifiedMode === 'string' ? headerObj.unifiedMode : undefined,
+            diffStats,
+            sourceStore: 'app',
+            status: 'idle',
+            messageCount,
+            artifactCount: artifacts.size,
+            preview,
+            createdAt,
+            updatedAt,
+          });
+        }
+      }
+    } catch {
+      // state.vscdb 异常时降级只扫描 JSONL transcripts
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  // 补充仅存在于 agent-transcripts JSONL（例如纯 cursor-agent ACP 产生的会话）
+  const extraTranscripts = [...transcripts.values()]
+    .filter((t) => !seen.has(t.composerId))
+    .sort((a, b) => b.mtimeMs - a.mtimeMs);
+  for (const t of extraTranscripts) {
+    if (results.length >= maxItems) break;
+    const artifacts = new Map<string, SessionArtifactItem>();
+    const msgs = parseGrokTranscriptJsonl(t.filePath, '', artifacts, t.mtimeMs);
+    if (msgs.length === 0) continue;
+    const firstUser = msgs.find((m) => m.role === 'user')?.text ?? '';
+    const lastMsg = msgs[msgs.length - 1];
+    results.push({
+      key: `${nodeId}:grok:${t.composerId}`,
+      nodeId,
+      nodeLabel,
+      tool: 'grok',
+      sessionId: t.composerId,
+      title: cleanTitle(firstUser, `Grok Build ${t.composerId.slice(0, 8)}`),
+      cwd: '',
+      model: 'Grok Build',
+      sourceStore: 'cli',
+      status: 'idle',
+      messageCount: msgs.length,
+      artifactCount: artifacts.size,
+      preview: lastMsg?.text.slice(0, 80),
+      createdAt: t.mtimeMs,
+      updatedAt: t.mtimeMs,
+    });
+  }
+
+  results.sort((a, b) => b.updatedAt - a.updatedAt);
+  return results.slice(0, maxItems);
+}
+
+function readGrokBuildDetail(
+  nodeId: string,
+  nodeLabel: string,
+  sessionId: string,
+  limit = 60
+): ExternalSessionDetail | null {
+  const dbPath = getGrokBuildStateDbPath();
+  const projectsDir = getGrokBuildProjectsDir();
+  const transcripts = findGrokTranscriptFiles(projectsDir);
+  const transcript = transcripts.get(sessionId);
+
+  let headerObj: Record<string, unknown> | undefined;
+  let composerDataObj: Record<string, unknown> | undefined;
+  let createdAt = transcript?.mtimeMs ?? Date.now();
+  let updatedAt = transcript?.mtimeMs ?? Date.now();
+  let db: DatabaseSync | null = null;
+  let hasDbEntry = false;
+
+  const artifacts = new Map<string, SessionArtifactItem>();
+  let messages: ExternalChatMessage[] = [];
+  let detectedModel: string | undefined;
+
+  if (existsSync(dbPath)) {
+    try {
+      db = new DatabaseSync(dbPath, { readOnly: true });
+      const hasHeadersTable = db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'composerHeaders'")
+        .get() as { name?: string } | undefined;
+      if (hasHeadersTable?.name) {
+        const hRow = db
+          .prepare('SELECT createdAt, lastUpdatedAt, value FROM composerHeaders WHERE composerId = ?')
+          .get(sessionId) as { createdAt?: number; lastUpdatedAt?: number; value?: string } | undefined;
+        if (hRow) {
+          hasDbEntry = true;
+          if (hRow.value) {
+            try {
+              headerObj = JSON.parse(hRow.value) as Record<string, unknown>;
+            } catch {
+              // ignore
+            }
+          }
+          if (hRow.createdAt) createdAt = Number(hRow.createdAt);
+          if (hRow.lastUpdatedAt) updatedAt = Math.max(updatedAt, Number(hRow.lastUpdatedAt));
+        }
+      }
+      const cdRow = db
+        .prepare('SELECT value FROM cursorDiskKV WHERE key = ?')
+        .get(`composerData:${sessionId}`) as { value?: string } | undefined;
+      if (cdRow?.value) {
+        hasDbEntry = true;
+        try {
+          composerDataObj = JSON.parse(cdRow.value) as Record<string, unknown>;
+        } catch {
+          // ignore
+        }
+      }
+      const cwd = decodeGrokCwd(headerObj, composerDataObj);
+      const modelConfig = composerDataObj?.modelConfig as { modelName?: unknown } | undefined;
+      if (typeof modelConfig?.modelName === 'string' && modelConfig.modelName.trim()) {
+        detectedModel = modelConfig.modelName.trim();
+      }
+      if (transcript) {
+        messages = parseGrokTranscriptJsonl(transcript.filePath, cwd, artifacts, createdAt);
+      }
+      if (messages.length === 0 && db) {
+        const bb = readGrokBubblesFromDb(db, sessionId, cwd, artifacts);
+        messages = bb.messages;
+        if (!detectedModel && bb.detectedModel) detectedModel = bb.detectedModel;
+      }
+    } catch {
+      // fallback to transcript below
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  if (!hasDbEntry && !transcript) return null;
+  const cwd = decodeGrokCwd(headerObj, composerDataObj);
+  if (messages.length === 0 && transcript) {
+    messages = parseGrokTranscriptJsonl(transcript.filePath, cwd, artifacts, createdAt);
+  }
+  if (cwd) appendGitDirtyArtifacts(cwd, artifacts);
+  const diffStats = cwd ? computeGitDiffStats(cwd) : undefined;
+  const proj = resolveProjectByCwd(loadCodexProjectContext(), cwd);
+
+  const rawName = typeof headerObj?.name === 'string' ? headerObj.name.trim() : '';
+  const firstUserText = messages.find((m) => m.role === 'user')?.text ?? messages[0]?.text ?? '';
+  const displayTitle = cleanTitle(rawName || firstUserText, `Grok Build ${sessionId.slice(0, 8)}`);
+
+  const summary: ExternalSessionSummary = {
+    key: `${nodeId}:grok:${sessionId}`,
+    nodeId,
+    nodeLabel,
+    tool: 'grok',
+    sessionId,
+    title: displayTitle,
+    cwd,
+    projectId: proj?.projectId,
+    projectName: proj?.projectName,
+    projectPosition: proj?.projectPosition,
+    model: formatModelLabel(detectedModel) ?? 'Grok Build',
+    rawModel: detectedModel,
+    accessMode: typeof headerObj?.unifiedMode === 'string' ? headerObj.unifiedMode : undefined,
+    diffStats,
+    sourceStore: hasDbEntry ? 'app' : 'cli',
+    status: 'idle',
+    messageCount: messages.length,
+    artifactCount: artifacts.size,
+    preview: messages[messages.length - 1]?.text.slice(0, 80),
+    createdAt,
+    updatedAt,
+  };
+  return {
+    session: summary,
+    messages: messages.slice(-limit),
+    artifacts: [...artifacts.values()],
+    hasMore: messages.length > limit,
   };
 }
 
@@ -3496,6 +4299,10 @@ export function listAllLocalSessions(
     all.push(...listWorkBuddySessions(nodeId, nodeLabel, maxPerTool));
   }
 
+  if (!opts?.tool || opts.tool === 'grok') {
+    all.push(...listGrokBuildSessions(nodeId, nodeLabel, maxPerTool));
+  }
+
   all.sort((a, b) => b.updatedAt - a.updatedAt);
   if (!opts?.tool) listCache = { ts: now, items: all };
   return all;
@@ -3533,6 +4340,9 @@ export function readLocalSessionDetail(
   if (tool === 'workbuddy') {
     return readWorkBuddyDetail(nodeId, nodeLabel, sessionId, limit);
   }
+  if (tool === 'grok') {
+    return readGrokBuildDetail(nodeId, nodeLabel, sessionId, limit);
+  }
   if (tool === 'claude') {
     const files = walkFiles(join(home, '.claude', 'projects'), (n) => n.endsWith('.jsonl'), 4);
     const hit = files.find((f) => basename(f.path, '.jsonl') === sessionId || f.path.includes(sessionId));
@@ -3542,13 +4352,71 @@ export function readLocalSessionDetail(
   return null;
 }
 
+/** 受控只读读取本机图片文件二进制（严格限定图片扩展名白名单与 15MB 上限，供工作台 <img> 直出） */
+export function readLocalImageBinary(opts: {
+  filePath: string;
+  cwd?: string;
+}): {
+  ok: boolean;
+  statusCode?: number;
+  error?: string;
+  path?: string;
+  name?: string;
+  mime?: string;
+  sizeBytes?: number;
+  mtimeMs?: number;
+  base64?: string;
+} {
+  const abs = normalizeLocalFilePath(opts.filePath, opts.cwd);
+  if (!abs) {
+    return { ok: false, statusCode: 400, error: '图片路径无效' };
+  }
+  const ext = extname(abs).toLowerCase();
+  const mime = IMAGE_MIME_BY_EXT[ext];
+  if (!mime || !IMAGE_EXTS.has(ext)) {
+    return { ok: false, statusCode: 400, error: '仅允许读取图片文件（png/jpg/webp/gif/bmp/ico/avif/svg）' };
+  }
+  if (BLOCKED_SECRET_FILE.test(abs)) {
+    return { ok: false, statusCode: 403, error: '敏感文件禁止访问' };
+  }
+  if (!existsSync(abs)) {
+    return { ok: false, statusCode: 404, error: '图片文件已移动或不存在' };
+  }
+  let st;
+  try {
+    st = statSync(abs);
+  } catch {
+    return { ok: false, statusCode: 404, error: '无法读取图片元信息' };
+  }
+  if (st.isDirectory()) {
+    return { ok: false, statusCode: 400, error: '目标路径是目录而非图片文件' };
+  }
+  if (st.size > MAX_LOCAL_IMAGE_BYTES) {
+    return { ok: false, statusCode: 413, error: '图片超过 15MB，请点击「打开目录」使用系统看图器查看' };
+  }
+  try {
+    const base64 = readFileSync(abs).toString('base64');
+    return {
+      ok: true,
+      path: abs,
+      name: basename(abs),
+      mime,
+      sizeBytes: st.size,
+      mtimeMs: st.mtimeMs,
+      base64,
+    };
+  } catch (err) {
+    return { ok: false, statusCode: 500, error: err instanceof Error ? err.message : '读取图片失败' };
+  }
+}
+
 /** 预览产物文件内容 / 查看 Git 改动对比 / 在资源管理器打开所在目录 */
 export function inspectLocalArtifact(opts: {
   filePath: string;
   cwd?: string;
   mode: 'content' | 'diff' | 'open_folder';
 }): SessionArtifactPreview {
-  const abs = resolve(opts.filePath);
+  const abs = normalizeLocalFilePath(opts.filePath, opts.cwd) || resolve(opts.filePath);
   const name = basename(abs);
   const kind = classifyArtifactKind(abs);
 
@@ -3597,11 +4465,11 @@ export function inspectLocalArtifact(opts: {
 
   const st = statSync(abs);
   if (kind === 'image') {
-    if (st.size > 2 * 1024 * 1024) {
-      return { path: abs, name, kind, isGitRepo, error: '图片超过 2MB，请点击「打开文件夹」直接查看' };
+    if (st.size > MAX_LOCAL_IMAGE_BYTES) {
+      return { path: abs, name, kind, isGitRepo, error: '图片超过 15MB，请点击「打开目录」直接查看' };
     }
-    const ext = extname(abs).toLowerCase().slice(1);
-    const mime = ext === 'svg' ? 'image/svg+xml' : ext === 'jpg' ? 'image/jpeg' : `image/${ext}`;
+    const ext = extname(abs).toLowerCase();
+    const mime = IMAGE_MIME_BY_EXT[ext] ?? `image/${ext.slice(1)}`;
     const b64 = readFileSync(abs).toString('base64');
     return { path: abs, name, kind, isGitRepo, dataUrl: `data:${mime};base64,${b64}` };
   }

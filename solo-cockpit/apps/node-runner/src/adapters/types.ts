@@ -139,6 +139,133 @@ export function resolveWorkBuddyCli(args: string[]): { executable: string; args:
   return null;
 }
 
+let cachedWinProxyEnv: { ts: number; env: Record<string, string> } | null = null;
+
+/**
+ * 读取 Windows 系统代理设置（HKCU\...\Internet Settings）并转为子进程标准 HTTP_PROXY/HTTPS_PROXY。
+ * 仅在当前进程未显式设置代理环境变量时启用，并始终附加 NO_PROXY=127.0.0.1,localhost，
+ * 避免本机探活受系统代理干扰，同时让 cursor-agent 等不自动读取 WinINet 的 CLI 能稳定走系统代理。
+ */
+export function readWindowsSystemProxyEnv(): Record<string, string> {
+  if (process.platform !== 'win32') return {};
+  if (process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy) {
+    return {};
+  }
+  const now = Date.now();
+  if (cachedWinProxyEnv && now - cachedWinProxyEnv.ts < 30_000) {
+    return { ...cachedWinProxyEnv.env };
+  }
+  const out: Record<string, string> = {};
+  try {
+    const regKey = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';
+    const enableRes = spawnSync('reg.exe', ['query', regKey, '/v', 'ProxyEnable'], {
+      encoding: 'utf8',
+      timeout: 2000,
+      windowsHide: true,
+    });
+    if (enableRes.status === 0 && /0x1\b/i.test(enableRes.stdout || '')) {
+      const serverRes = spawnSync('reg.exe', ['query', regKey, '/v', 'ProxyServer'], {
+        encoding: 'utf8',
+        timeout: 2000,
+        windowsHide: true,
+      });
+      const m = (serverRes.stdout || '').match(/ProxyServer\s+REG_SZ\s+(.+)/i);
+      const rawServer = m?.[1]?.trim() ?? '';
+      if (rawServer) {
+        let httpProxy = '';
+        let httpsProxy = '';
+        if (rawServer.includes('=')) {
+          for (const part of rawServer.split(';')) {
+            const idx = part.indexOf('=');
+            if (idx <= 0) continue;
+            const scheme = part.slice(0, idx).trim().toLowerCase();
+            const val = part.slice(idx + 1).trim();
+            if (!val) continue;
+            const url = /^[a-z]+:\/\//i.test(val) ? val : `http://${val}`;
+            if (scheme === 'http') httpProxy = url;
+            else if (scheme === 'https') httpsProxy = url;
+          }
+          if (!httpsProxy && httpProxy) httpsProxy = httpProxy;
+          if (!httpProxy && httpsProxy) httpProxy = httpsProxy;
+        } else {
+          const url = /^[a-z]+:\/\//i.test(rawServer) ? rawServer : `http://${rawServer}`;
+          httpProxy = url;
+          httpsProxy = url;
+        }
+        if (httpProxy) out.HTTP_PROXY = httpProxy;
+        if (httpsProxy) out.HTTPS_PROXY = httpsProxy;
+        if (httpProxy || httpsProxy) {
+          out.NO_PROXY = process.env.NO_PROXY || '127.0.0.1,localhost';
+        }
+      }
+    }
+  } catch {
+    // 只读查询失败时静默降级为空
+  }
+  cachedWinProxyEnv = { ts: now, env: out };
+  return { ...out };
+}
+
+/**
+ * 解析官方 Cursor / Grok Build Agent CLI（cursor-agent）：
+ * - Windows 优先直连 %LOCALAPPDATA%\cursor-agent\versions\<latest>\node.exe + index.js，
+ *   绕开 cursor-agent.cmd -> powershell.exe 包装层，彻底消除子进程孤儿泄漏与启动延迟；
+ * - 支持 COCKPIT_CURSOR_AGENT_BIN 显式覆盖；
+ * - 非 Windows 平台自动回退 PATH 中的 cursor-agent / agent。
+ */
+export function resolveCursorAgentCli(args: string[]): { executable: string; args: string[] } | null {
+  const override = process.env.COCKPIT_CURSOR_AGENT_BIN?.trim();
+  if (override && existsSync(override)) {
+    if (/\.(?:mjs|cjs|js)$/i.test(override)) {
+      return { executable: process.execPath, args: [override, ...args] };
+    }
+    return { executable: override, args };
+  }
+
+  if (process.platform === 'win32') {
+    const localAppData = process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local');
+    const baseDir = join(localAppData, 'cursor-agent');
+    const directNode = join(baseDir, 'node.exe');
+    const directIndex = join(baseDir, 'index.js');
+    if (existsSync(directNode) && existsSync(directIndex)) {
+      return { executable: directNode, args: [directIndex, ...args] };
+    }
+    const versionsDir = join(baseDir, 'versions');
+    if (existsSync(versionsDir)) {
+      try {
+        const parseDateScore = (name: string): number => {
+          const parts = name.split('-')[0]?.split('.') ?? [];
+          if (parts.length !== 3) return 0;
+          return Number(`${parts[0]}${parts[1]!.padStart(2, '0')}${parts[2]!.padStart(2, '0')}`) || 0;
+        };
+        const dirs = readdirSync(versionsDir, { withFileTypes: true })
+          .filter((e) => e.isDirectory() && /^\d{4}\.\d{1,2}\.\d{1,2}(?:-\d{2}-\d{2}-\d{2})?-[a-f0-9]+$/i.test(e.name))
+          .map((e) => e.name)
+          .sort((a, b) => parseDateScore(b) - parseDateScore(a) || b.localeCompare(a));
+        for (const ver of dirs) {
+          const nodeExe = join(versionsDir, ver, 'node.exe');
+          const indexJs = join(versionsDir, ver, 'index.js');
+          if (existsSync(nodeExe) && existsSync(indexJs)) {
+            return { executable: nodeExe, args: [indexJs, ...args] };
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return null;
+  }
+
+  for (const bin of ['cursor-agent', 'agent']) {
+    const res = spawnSync('which', [bin], { encoding: 'utf8' });
+    if (res.status === 0) {
+      const found = res.stdout.trim().split(/\r?\n/)[0];
+      if (found) return { executable: found, args };
+    }
+  }
+  return null;
+}
+
 /**
  * Windows 安全启动解析器（彻底避开 Node 22/24 直接 spawn .cmd 报 EINVAL 及 .ps1 报 ENOENT 的坑）：
  * 1. 对 codex 优先选用 Windows Codex Desktop 官方随附的最新版 codex.exe；
@@ -147,8 +274,10 @@ export function resolveWorkBuddyCli(args: string[]): { executable: string; args:
  * 4. 若找到 npm 全局生成的 .cmd 包装器，直接解析其中的 .exe / node 脚本路径，零 shell 注入风险！
  */
 export function resolveSafeSpawn(command: string, args: string[]): { executable: string; args: string[] } | null {
-  if (command.toLowerCase() === 'codebuddy') return resolveFullWorkBuddyCli(args);
-  if (command.toLowerCase() === 'workbuddy') {
+  const lowCmd = command.toLowerCase();
+  if (lowCmd === 'cursor-agent' || lowCmd === 'grok-build') return resolveCursorAgentCli(args);
+  if (lowCmd === 'codebuddy') return resolveFullWorkBuddyCli(args);
+  if (lowCmd === 'workbuddy') {
     const bundled = resolveWorkBuddyCli(args);
     if (bundled) return bundled;
     // 若未装桌面端但全局装了 codebuddy CLI，自动平滑回退
@@ -269,10 +398,17 @@ export function probeLocalCli(command: string): { installed: boolean; executable
   const resolved = resolveSafeSpawn(command, ['--version']);
   if (!resolved) return { installed: false };
   try {
+    const lowCmd = command.toLowerCase();
+    const localAppData = process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local');
     const extraEnv: Record<string, string> =
-      command.toLowerCase() === 'workbuddy'
+      lowCmd === 'workbuddy'
         ? { CODEBUDDY_CONFIG_DIR: getWorkBuddyConfigDir(), WORKBUDDY_CONFIG_DIR: getWorkBuddyConfigDir() }
-        : {};
+        : lowCmd === 'cursor-agent' || lowCmd === 'grok-build'
+          ? {
+              CURSOR_INVOKED_AS: 'cursor-agent',
+              NODE_COMPILE_CACHE: process.env.NODE_COMPILE_CACHE || join(localAppData, 'cursor-compile-cache'),
+            }
+          : {};
     const out = spawnSync(resolved.executable, resolved.args, {
       encoding: 'utf8',
       timeout: 6000,

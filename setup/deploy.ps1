@@ -35,7 +35,7 @@ try {
       & $PnpmExe --filter $Project test
       if ($LASTEXITCODE -ne 0) { throw "Regression failed: $Project" }
     }
-    & $NodeExe --test 'packages/dsh-workbench/test/*.test.js'
+    & $NodeExe --test 'packages/dsh-workbench/test/*.test.js' 'packages/dsh-workbench/test/*.test.mjs'
     if ($LASTEXITCODE -ne 0) { throw 'DSH plugin regression failed.' }
   } else { Write-Warning 'Tests skipped. This installation is NOT accepted/verified yet.' }
 } finally { Pop-Location }

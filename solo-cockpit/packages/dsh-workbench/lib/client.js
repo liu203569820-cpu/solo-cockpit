@@ -373,8 +373,16 @@ window.__ModuleLoader__.load({
         });
       }
 
+      const clearSlots = () => {
+        const disposers = [offSidebar, offMain];
+        offSidebar = offMain = null;
+        for (const dispose of disposers) {
+          try { dispose?.(); } catch {}
+        }
+      };
+
       const mountSlots = () => {
-        if (!ctx.slots || typeof ctx.slots.register !== "function") return;
+        if (!ctx.slots || typeof ctx.slots.register !== "function") return clearSlots;
         const bindT = () => (ctx.locale && typeof ctx.locale.bind === "function" ? ctx.locale.bind(NS) : (k) => LOCALES["zh-CN"][k] || k);
         if (!offMain) {
           const res = ctx.slots.register(
@@ -404,12 +412,11 @@ window.__ModuleLoader__.load({
           );
           offSidebar = typeof res === "function" ? res : () => {};
         }
+        return clearSlots;
       };
 
       if (ctx.slots && typeof ctx.slots.inject === "function") {
-        ctx.slots.inject("sidebar.panellist", () => {
-          mountSlots();
-        });
+        ctx.slots.inject("sidebar.panellist", mountSlots);
       } else {
         mountSlots();
       }
@@ -420,14 +427,7 @@ window.__ModuleLoader__.load({
             layoutService.selectPanel(null);
           }
         } catch {}
-        if (offSidebar) {
-          try { offSidebar(); } catch {}
-          offSidebar = null;
-        }
-        if (offMain) {
-          try { offMain(); } catch {}
-          offMain = null;
-        }
+        clearSlots();
         statusStore.destroy();
       }, "solo-cockpit-workbench: cleanup");
     }

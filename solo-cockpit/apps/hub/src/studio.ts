@@ -2154,6 +2154,22 @@ export class StudioEngine {
     return out;
   }
 
+  /** 同一交付版本只有明确核对过当前任务版本，且退回后转通过或原验收定义已失效时才可复核。 */
+  public canReviewTaskRevision(
+    task: StudioTaskRecord,
+    verdict: 'approved' | 'rejected',
+    expectedTaskRevision?: number
+  ): boolean {
+    if (expectedTaskRevision !== undefined && expectedTaskRevision !== task.revision) return false;
+    const prior = task.reviews.findLast(r => !r.staleArchived && r.handoffRev === task.handoffRev);
+    if (!prior) return true;
+    if (expectedTaskRevision !== task.revision) return false;
+    if (prior.verdict === 'rejected') return verdict === 'approved';
+    const owner = this.rooms.getRoom(task.roomId)?.participants.find(p => p.runId === task.ownerRunId);
+    return task.currentStep !== 'done' && Boolean(prior.acceptedDefinitionDigest) &&
+      prior.acceptedDefinitionDigest !== studioTaskDefinitionDigest(task, owner);
+  }
+
   /**
    * 第三方复现验收（M5 / M10）：
    * - 迟到的旧版验收回执（handoffRev < task.handoffRev）只能归档，任务保持当前最新版待审，绝不提前发终报！
@@ -2164,6 +2180,7 @@ export class StudioEngine {
     roomId: string;
     taskId: string;
     handoffRev: number;
+    expectedTaskRevision?: number;
     reviewerRunId: string;
     reviewerLabel: string;
     verdict: 'approved' | 'rejected';
@@ -2173,18 +2190,23 @@ export class StudioEngine {
   }): { task: StudioTaskRecord; review: StudioReviewRecord; staleArchived: boolean } {
     const task = this.getTask(params.taskId);
     if (!task || task.roomId !== params.roomId) throw new Error(`任务卡 ${params.taskId} 不存在`);
+    if (!Number.isSafeInteger(params.handoffRev) || params.handoffRev < 1 ||
+        !['approved', 'rejected'].includes(params.verdict) || !params.reviewerRunId?.trim()) {
+      throw new Error('请明确验收人、交付版本及通过或退回的结论');
+    }
     if (task.handoffRev < 1) throw new Error('该任务尚未提交交付物，无法验收');
 
     // 硬性禁自审不变量：任务负责人与独立评审人绝不可为同一成员或同一原会话
-    if (params.reviewerRunId && params.reviewerRunId === task.ownerRunId) {
+    if (params.reviewerRunId === task.ownerRunId ||
+        (isHumanRunId(params.reviewerRunId) && isHumanRunId(task.ownerRunId))) {
       throw new Error('禁止自审：任务负责人不能评审或验收自己负责的任务卡');
     }
     const room = this.rooms.getRoom(params.roomId);
     const ownerSeat = room?.participants.find((p) => p.runId === task.ownerRunId);
     const reviewerSeat = room?.participants.find((p) => p.runId === params.reviewerRunId);
-    const ownerSid = ownerSeat?.sourceSessionId || ownerSeat?.sessionId;
-    const reviewerSid = reviewerSeat?.sourceSessionId || reviewerSeat?.sessionId;
-    if (ownerSid && reviewerSid && ownerSid === reviewerSid) {
+    const ownerSessions = [ownerSeat?.sourceSessionId, ownerSeat?.actualSessionId, ownerSeat?.sessionId].filter(Boolean);
+    const reviewerSessions = [reviewerSeat?.sourceSessionId, reviewerSeat?.actualSessionId, reviewerSeat?.sessionId];
+    if (ownerSessions.some(id => reviewerSessions.includes(id))) {
       throw new Error('禁止自审：评审人与负责人绑定了同一原会话，无法自审');
     }
     if (params.enforceApprovedRole) {
@@ -2205,6 +2227,12 @@ export class StudioEngine {
     const now = Date.now();
     const events: EventRecord[] = [];
     const out = this.db.transaction(() => {
+      const current = this.getTask(params.taskId);
+      if (!current || current.revision !== task.revision) throw new Error('任务卡已更新，请刷新后重新核对');
+      if (params.handoffRev === current.handoffRev &&
+          !this.canReviewTaskRevision(current, params.verdict, params.expectedTaskRevision)) {
+        throw new Error('当前交付版本已有验收结论或任务已更新，请刷新后核对');
+      }
       // 1. 旧版验收迟到防覆写拦截！
       if (params.handoffRev < task.handoffRev) {
         const staleReason = `V${params.handoffRev} 验收回执迟到，当前已提交 V${task.handoffRev}，仅归档不影响第 ${task.handoffRev} 版待审状态`;

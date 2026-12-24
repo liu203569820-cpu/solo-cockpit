@@ -49,7 +49,11 @@ test('approved plan persists dependencies, releases only verified upstream and p
     f.deliver(false);
     assert.equal(f.reconcile().find(x=>x.taskId===f.b.taskId)?.status,'waiting_dependency');
     f.studio.cancelPlanDispatch({roomId:f.room.roomId,taskId:f.b.taskId,actorId:'human',reason:'no longer needed'});
-    f.studio.reviewTask({roomId:f.room.roomId,taskId:f.a.taskId,handoffRev:1,reviewerRunId:'reviewer',reviewerLabel:'Reviewer',verdict:'approved'});
+    const review = {roomId:f.room.roomId,taskId:f.a.taskId,handoffRev:1,reviewerRunId:'reviewer',reviewerLabel:'Reviewer',verdict:'approved' as const};
+    assert.throws(() => f.studio.reviewTask(review), /已有验收结论/);
+    const expectedTaskRevision = f.studio.getTask(f.a.taskId)!.revision;
+    f.studio.reviewTask({...review, expectedTaskRevision});
+    assert.throws(() => f.studio.reviewTask({...review, expectedTaskRevision}), /已有验收结论/);
     assert.equal(f.reconcile().find(x=>x.taskId===f.b.taskId)?.status,'cancelled');
     assert.equal(f.approve().items.find(x=>x.taskId===f.b.taskId)?.status,'cancelled');
     assert.equal(f.reconcile().find(x=>x.taskId===f.c.taskId)?.status,'queued');
